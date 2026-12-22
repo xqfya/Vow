@@ -1,0 +1,91 @@
+// A tour of Vow.
+
+record Account {
+    owner: String
+    balance: Int
+}
+
+choice Shape {
+    Circle(Float)
+    Rect(Float, Float)
+}
+
+// Recursive data lives in a Box. It is freed automatically.
+choice Tree {
+    Leaf
+    Node(Box<Tree>, Int, Box<Tree>)
+}
+
+vow area(s: Shape) -> Float {
+    when s {
+        Circle(r) => 3.14159 * r * r
+        Rect(w, h) => w * h
+    }
+}
+
+// `edit` means this function changes its argument, and callers must say so too.
+// Contracts are checked when the program runs.
+vow deposit(account: edit Account, amount: Int)
+    expects amount > 0
+    promises account.balance >= amount
+{
+    account.balance += amount
+}
+
+// `take` means this function takes the value for good.
+vow insert(tree: take Tree, value: Int) -> Tree {
+    when take tree {
+        Leaf => Node(box(Leaf), value, box(Leaf))
+        Node(l, v, r) => {
+            if value < v {
+                Node(box(insert(unbox(l), value)), v, r)
+            } else {
+                Node(l, v, box(insert(unbox(r), value)))
+            }
+        }
+    }
+}
+
+vow collect(tree: Tree, out: edit List<Int>) {
+    when tree {
+        Leaf => {}
+        Node(l, v, r) => {
+            collect(*l, edit out)
+            out.push(v)
+            collect(*r, edit out)
+        }
+    }
+}
+
+// Failures are values, and `?` passes them on.
+vow add_text(a: String, b: String) -> Option<Int> {
+    let x = parse_int(a)?
+    let y = parse_int(b)?
+    Some(x + y)
+}
+
+vow main() uses Console {
+    let shapes = [Circle(1.0), Rect(2.0, 3.5)]
+    for s in shapes { print("{s} has area {area(s)}") }
+
+    var account = Account { owner: "Ada", balance: 10 }
+    deposit(edit account, 32)
+    print("{account}")
+
+    var tree = Leaf
+    for v in [5, 2, 8, 1, 9, 3] { tree = insert(tree, v) }
+    var sorted: List<Int> = []
+    collect(tree, edit sorted)
+    print("sorted: {sorted}")
+
+    print("{add_text("40", "2")} {add_text("40", "two")}")
+
+    var counts: Map<String, Int> = new_map()
+    for word in "the cat and the dog and the bird".split(" ") {
+        when counts.index_of(word) {
+            Some(i) => counts.values[i] += 1
+            None => counts.insert(word.clone(), 1)
+        }
+    }
+    for i in 0..counts.len() { print("{counts.keys[i]}: {counts.values[i]}") }
+}

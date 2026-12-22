@@ -1,0 +1,214 @@
+// Source text -> tokens. Newlines are recorded on the following token.
+
+record Span { file: Int, start: Int, end: Int }
+
+vow to(a: Span, b: Span) -> Span { Span { file: a.file, start: a.start, end: max(a.end, b.end) } }
+
+record Diag { span: Span, msg: String, help: String }
+
+vow err<T>(span: Span, msg: take String) -> Result<T, Diag> { Err(Diag { span: span, msg: msg, help: "" }) }
+vow err_help<T>(span: Span, msg: take String, help: take String) -> Result<T, Diag> {
+    Err(Diag { span: span, msg: msg, help: help })
+}
+
+choice StrTok {
+    SLit(String)
+    /// An interpolated expression.
+    SCode(List<Token>)
+}
+
+choice Tok {
+    KIdent(String)
+    KInt(U64)
+    /// Source text, so that no compiler ever rounds it differently.
+    KFloat(String)
+    KStr(List<StrTok>)
+    KByte(U8)
+    KP(String)
+    KEof
+}
+
+record Token { tok: Tok, span: Span, nl: Bool }
+
+// `>>` is deliberately absent so that `List<List<Int>>` parses; see the parser.
+const PUNCT: String = "+% -% *% .. -> => == != <= >= && || << += -= *= /= %= + - * / % = < > ! ~ & | ^ ( ) [ ] \{ \} , : ; . ?"
+
+vow at0(s: String, i: Int) -> U8 { if i < s.len() { s[i] } else { 0 } }
+
+vow escape(s: String, i: edit Int, span: Span) -> Result<U8, Diag> {
+    let c = at0(s, i)
+    i += 1
+    when c {
+        'n' => Ok('\n')
+        't' => Ok('\t')
+        'r' => Ok('\r')
+        '0' => Ok(0)
+        '\\' => Ok(c)
+        '"' => Ok(c)
+        '\'' => Ok(c)
+        '{' => Ok(c)
+        '}' => Ok(c)
+        _ => err_help(span, "unknown escape sequence", "valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\' \\\{ \\\}")
+    }
+}
+
+/// Position after a nested string literal that starts at `from`.
+vow skip_string(s: String, from: Int, end: Int) -> Int {
+    var i = from + 1
+    while i < end && s[i] != '"' { i += if s[i] == '\\' { 2 } else { 1 } }
+    i + 1
+}
+
+vow digit_value(b: U8) -> Int {
+    if b.is_digit() { return (b - '0') as Int }
+    if b >= 'a' && b <= 'f' { return (b - 'a') as Int + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A') as Int + 10 }
+    99
+}
+
+vow parse_radix(s: String, start: Int, end: Int, radix: Int, span: Span) -> Result<U64, Diag> {
+    var n: U64 = 0
+    var any = false
+    for i in start..end {
+        if s[i] == '_' { continue }
+        let d = digit_value(s[i])
+        if d >= radix { return err(span, "invalid number") }
+        if n > (0xffff_ffff_ffff_ffff - d as U64) / radix as U64 { return err(span, "this number is too large") }
+        n = n * radix as U64 + d as U64
+        any = true
+    }
+    if any { Ok(n) } else { err(span, "invalid number") }
+}
+
+vow lex_number(s: String, i: edit Int, end: Int, file: Int) -> Result<Tok, Diag> {
+    let b = i
+    let next = at0(s, i + 1)
+    if s[i] == '0' && (next == 'x' || next == 'b') {
+        i += 2
+        while i < end && (s[i].is_alpha() || s[i].is_digit()) { i += 1 }
+        let n = parse_radix(s, b + 2, i, if next == 'x' { 16 } else { 2 }, Span { file: file, start: b, end: i })?
+        return Ok(KInt(n))
+    }
+    var float = false
+    while i < end {
+        let d = s[i]
+        let next_digit = i + 1 < end && s[i + 1].is_digit()
+        if d.is_digit() || d == '_' {
+            i += 1
+        } else if d == '.' && next_digit && !float {
+            float = true
+            i += 1
+        } else if d == 'e' && (next_digit || (i + 2 < end && s[i + 1] == '-' && s[i + 2].is_digit())) {
+            float = true
+            i += 2
+        } else {
+            break
+        }
+    }
+    if float { return Ok(KFloat(s.slice(b, i).replace_all("_", ""))) }
+    Ok(KInt(parse_radix(s, b, i, 10, Span { file: file, start: b, end: i })?))
+}
+
+vow lex_string(s: String, i: edit Int, end: Int, file: Int) -> Result<Tok, Diag> {
+    let b = i
+    i += 1
+    var parts: List<StrTok> = []
+    var lit = ""
+    while true {
+        if i >= end || s[i] == '\n' {
+            return err(Span { file: file, start: b, end: i }, "this string is never closed")
+        }
+        let c = s[i]
+        if c == '"' {
+            i += 1
+            break
+        }
+        if c == '\\' {
+            i += 1
+            let here = Span { file: file, start: i - 1, end: min(i + 1, end) }
+            lit.push(escape(s, edit i, here)?)
+            continue
+        }
+        if c != '{' {
+            lit.push(c)
+            i += 1
+            continue
+        }
+        let open = i + 1
+        var depth = 1
+        i += 1
+        while i < end && depth > 0 && s[i] != '\n' {
+            if s[i] == '"' {
+                i = skip_string(s, i, end)
+                continue
+            }
+            if s[i] == '{' { depth += 1 }
+            if s[i] == '}' { depth -= 1 }
+            i += 1
+        }
+        if depth > 0 {
+            return err_help(Span { file: file, start: open - 1, end: open }, "this `\{` is never closed", "write `\\\{` for a literal brace")
+        }
+        if lit.len() > 0 { parts.push(SLit(replace(edit lit, ""))) }
+        parts.push(SCode(lex(s, file, open, i - 1)?))
+    }
+    if lit.len() > 0 || parts.len() == 0 { parts.push(SLit(lit)) }
+    Ok(KStr(parts))
+}
+
+vow lex(s: String, file: Int, start: Int, end: Int) -> Result<List<Token>, Diag> {
+    let puncts = PUNCT.split(" ")
+    var out: List<Token> = []
+    var i = start
+    var nl = false
+    while i < end {
+        let c = s[i]
+        let b = i
+        if c == '\n' {
+            nl = true
+            i += 1
+            continue
+        }
+        if c.is_space() {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < end && s[i + 1] == '/' {
+            while i < end && s[i] != '\n' { i += 1 }
+            continue
+        }
+        let tok = if c.is_alpha() {
+            while i < end && (s[i].is_alpha() || s[i].is_digit()) { i += 1 }
+            KIdent(s.slice(b, i))
+        } else if c.is_digit() {
+            lex_number(s, edit i, end, file)?
+        } else if c == '\'' {
+            i += 1
+            var v = at0(s, i)
+            i += 1
+            if v == '\\' { v = escape(s, edit i, Span { file: file, start: b, end: b + 2 })? }
+            if at0(s, i) != '\'' || v >= 128 {
+                return err_help(Span { file: file, start: b, end: min(i, end) }, "a byte literal holds exactly one ASCII character", "use \"...\" for text")
+            }
+            i += 1
+            KByte(v)
+        } else if c == '"' {
+            lex_string(s, edit i, end, file)?
+        } else {
+            var found = -1
+            for k in 0..puncts.len() {
+                if s.has_at(i, puncts[k]) && i + puncts[k].len() <= end {
+                    found = k
+                    break
+                }
+            }
+            if found < 0 { return err(Span { file: file, start: b, end: b + 1 }, "unexpected character") }
+            i += puncts[found].len()
+            KP(puncts[found].clone())
+        }
+        out.push(Token { tok: tok, span: Span { file: file, start: b, end: i }, nl: nl })
+        nl = false
+    }
+    out.push(Token { tok: KEof, span: Span { file: file, start: end, end: end }, nl: true })
+    Ok(out)
+}

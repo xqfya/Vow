@@ -1,0 +1,323 @@
+// The Vow compiler, written in Vow.
+
+import "codegen.vow"
+
+const PRELUDE: String = embed("../lib/prelude.vow")
+const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n\nVow needs GCC or Clang. Set VOW_CC to choose one."
+
+vow fail(msg: String) -> Never uses Console, Env {
+    eprint("error: {msg}")
+    exit(1)
+}
+
+vow report(srcs: List<Source>, d: Diag) uses Console {
+    when srcs[d.span.file] {
+        s => {
+            let q = position(s, d.span.start)
+            let start = s.lines[q.line - 1]
+            var end = if q.line < s.lines.len() { s.lines[q.line] - 1 } else { s.text.len() }
+            if end > start && s.text[end - 1] == '\r' { end -= 1 }
+            let text = s.text.slice(start, max(start, end))
+            var chars = 0
+            var indent = ""
+            for i in 0..text.len() {
+                if text[i] & 0xC0 == 0x80 { continue }
+                chars += 1
+                if chars < q.col { indent.push(if text[i] == '\t' { '\t' } else { ' ' }) }
+            }
+            let width = max(1, min(d.span.end - d.span.start, max(chars + 1 - (q.col - 1), 1)))
+            let pad = filled("{q.line}".len(), " ").join("")
+            eprint("error: {d.msg}")
+            eprint("{pad}--> {s.path}:{q.line}:{q.col}")
+            eprint("{pad} |\n{q.line} | {text}\n{pad} | {indent}{filled(width, "^").join("")}")
+            if d.help != "" { eprint("{pad} = help: {d.help}") }
+            eprint("")
+        }
+    }
+}
+vow stop(srcs: List<Source>, errs: List<Diag>) -> Never uses Console, Env {
+    for d in errs { report(srcs, d) }
+    eprint("{errs.len()} error(s)")
+    exit(1)
+}
+
+/// `path` relative to the folder of the file `from`, always with `/`.
+vow beside(from: String, path: String) -> String {
+    var dir = 0
+    for i in 0..from.len() { if from[i] == '/' || from[i] == '\\' { dir = i + 1 } }
+    var out: List<String> = []
+    for part in "{from.slice(0, dir)}{path}".replace_all("\\", "/").split("/") {
+        if part == "." { continue }
+        let up = part == ".." && out.len() > 0 && out[out.len() - 1] != ".." && out[out.len() - 1] != ""
+        if up { out.pop() } else { out.push(part.clone()) }
+    }
+    out.join("/")
+}
+
+/// Replaces `embed("path")` with that file's contents, as a string literal.
+vow embed_files(toks: List<Token>, path: String) -> Result<List<Token>, Diag> uses File {
+    var out: List<Token> = []
+    var i = 0
+    while i < toks.len() {
+        var name: Option<String> = None
+        if i + 3 < toks.len() && toks[i].tok == KIdent("embed") && toks[i + 1].tok == KP("(") && toks[i + 3].tok == KP(")") {
+            when toks[i + 2].tok {
+                KStr(parts) => name = lit_only(parts)
+                _ => {}
+            }
+        }
+        when name {
+            Some(n) => {
+                let f = beside(path, n)
+                let span = toks[i].span.to(toks[i + 3].span)
+                when read_file(f) {
+                    Ok(data) => out.push(Token { tok: KStr([SLit(data)]), span: span, nl: toks[i].nl })
+                    Err(_) => return err(span, "cannot find {f}")
+                }
+                i += 4
+            }
+            None => {
+                out.push(toks[i].clone())
+                i += 1
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Loads a file and everything it imports, each file once.
+vow load(path: String, srcs: edit List<Source>, items: edit List<Item>) -> Result<Unit, Diag> uses Console, Env, File {
+    for s in srcs { if s.path == path { return Ok(unit()) } }
+    var text = when read_file(path) { Ok(t) => t, Err(_) => fail("cannot read {path}") }
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text = text.slice(3, text.len()) }
+    let file = srcs.len()
+    srcs.push(new_source(path, text))
+    var rest = parse(embed_files(lex(text, file, 0, text.len())?, path)?)?
+    rest.reverse()
+    while true {
+        when rest.pop() {
+            Some(it) => {
+                when it {
+                    IImport(q, span) => {
+                        let f = beside(path, q)
+                        if !file_exists(f) { return err(span, "cannot find {f}") }
+                        load(f, edit srcs, edit items)?
+                    }
+                    _ => {}
+                }
+                items.push(it)
+            }
+            None => break
+        }
+    }
+    Ok(unit())
+}
+
+vow before(a: Diag, b: Diag) -> Bool {
+    a.span.file < b.span.file || (a.span.file == b.span.file && a.span.start < b.span.start)
+}
+/// Sorts errors by position and drops repeats.
+vow tidy(errs: take List<Diag>) -> List<Diag> {
+    var xs = errs
+    for i in 1..xs.len() {
+        var j = i
+        while j > 0 && before(xs[j], xs[j - 1]) {
+            xs.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    var out: List<Diag> = []
+    for d in xs {
+        let n = out.len()
+        if n == 0 || out[n - 1].span != d.span || out[n - 1].msg != d.msg { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Checks a generic function as written, for any type it allows.
+vow check_general(p: Program, c: edit Checker, d: Int) -> Result<Unit, Diag> {
+    let targs = p.fns[d].generics.map(|g| prim("'{g}"))
+    let f = check_decl(p, edit c, 0, d, p.fns[d], targs)?
+    check_borrows(p, edit c, f)
+}
+vow check_instance(p: Program, c: edit Checker, i: Int) -> Result<TFn, Diag> {
+    let f = check_fn(p, edit c, i)?
+    check_borrows(p, edit c, f)?
+    Ok(f)
+}
+
+vow compile(given: String, need_main: Bool) -> String uses Console, Env, File {
+    let path = beside("", given)
+    var srcs = [new_source("<prelude>", PRELUDE)]
+    var items: List<Item> = []
+    let first = when lex(PRELUDE, 0, 0, PRELUDE.len()) { Ok(t) => parse(t), Err(d) => Err(d) }
+    when take first {
+        Ok(list) => items = list
+        Err(d) => stop(srcs, [d])
+    }
+    when load(path, edit srcs, edit items) {
+        Ok(_) => {}
+        Err(d) => stop(srcs, [d])
+    }
+    var errs: List<Diag> = []
+    let p = declare(items, edit errs)
+    if errs.len() > 0 { stop(srcs, errs) }
+    var c = new_checker()
+    let main = when roots(p, edit c) { Ok(m) => m, Err(d) => stop(srcs, [d]) }
+    c.general = true
+    var broken: List<Int> = []
+    for d in 0..p.fns.len() {
+        if p.fns[d].generics.len() == 0 || p.fns[d].kind == Builtin { continue }
+        when check_general(p, edit c, d) {
+            Ok(_) => {}
+            Err(e) => {
+                broken.push(d)
+                errs.push(e)
+            }
+        }
+    }
+    c.general = false
+    var fns: List<TFn> = []
+    var bad = 0
+    // Checking a function may request more generic instances.
+    while fns.len() + bad < c.insts.len() {
+        let i = fns.len() + bad
+        if broken.contains(c.insts[i].decl) {
+            bad += 1
+            continue
+        }
+        when check_instance(p, edit c, i) {
+            Ok(f) => fns.push(f)
+            Err(d) => {
+                bad += 1
+                let from = c.insts[i].span
+                if d.span.file == 0 && from.file != 0 {
+                    // Errors inside library generics are the caller's to fix.
+                    var names: List<String> = []
+                    for t in c.insts[i].targs { names.push(show(t)) }
+                    errs.push(Diag { span: from, msg: "`{p.fns[c.insts[i].decl].name}` cannot be used with {names.join(", ")}: {d.msg}", help: "" })
+                } else {
+                    errs.push(d)
+                }
+            }
+        }
+    }
+    if errs.len() > 0 { stop(srcs, tidy(errs)) }
+    when main {
+        Some(m) => {
+            let good = Ty { name: "Result", args: [prim("Unit"), prim("String")] }
+            if !fns[m].ret.is("Unit") && fns[m].ret != good {
+                stop(srcs, [Diag { span: p.fns[fns[m].decl].span, msg: "`main` has an unsupported return type", help: "return nothing, or `Result<Unit, String>`" }])
+            }
+        }
+        None => {
+            if need_main { fail("{path} has no `main` function\n  = help: add `vow main() uses Console \{ ... \}`") }
+        }
+    }
+    generate(Input { p: p, fns: fns, srcs: srcs }, c, main)
+}
+
+vow exe_suffix() -> String uses Env { if is_windows() { ".exe" } else { "" } }
+
+vow find_cc() -> String uses Console, Env, File {
+    when env("VOW_CC") {
+        Some(cc) => return cc
+        None => {}
+    }
+    var dirs = env("PATH").unwrap_or("").split(if is_windows() { ";" } else { ":" })
+    if is_windows() {
+        dirs.push("C:\\msys64\\ucrt64\\bin")
+        dirs.push("C:\\msys64\\mingw64\\bin")
+    }
+    for n in ["gcc", "clang", "cc"] {
+        for d in dirs {
+            let f = "{d}/{n}{exe_suffix()}"
+            if d != "" && file_exists(f) { return f }
+        }
+    }
+    fail("no C compiler found\n  = help: install GCC or Clang, or set VOW_CC to its path")
+}
+
+record Options { debug: Bool, track: Bool, window: Bool }
+
+vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
+    let tmp = "{out}.{process_id()}.vow.c"
+    when write_file(tmp, c) {
+        Ok(_) => {}
+        Err(e) => fail(e)
+    }
+    let cc = find_cc()
+    var cmd = [cc.clone(), "-std=gnu11", "-w", "-pthread", "-fno-math-errno", "-ffp-contract=off", if o.debug { "-O0" } else { "-O2" }]
+    if o.track { cmd.push("-DVOW_TRACK") }
+    if is_windows() {
+        cmd.push("-static")
+        if o.window { cmd.push("-mwindows") }
+        cmd.push("-Wl,--stack,67108864")
+        // MinGW's compiler needs its own folder on PATH to find its DLLs.
+        var end = 0
+        for i in 0..cc.len() { if cc[i] == '/' || cc[i] == '\\' { end = i } }
+        if end > 0 { set_env("PATH", "{cc.slice(0, end)};{env("PATH").unwrap_or("")}") }
+    }
+    for a in [tmp.clone(), "-o", out.clone(), "-lm"] { cmd.push(a.clone()) }
+    if is_windows() && c.contains("#define VOW_SYSTEM") {
+        for l in ["-lwinhttp", "-lgdiplus", "-lgdi32", "-luser32", "-lshell32", "-lcrypt32", "-lole32"] { cmd.push(l.clone()) }
+    }
+    let code = run_command(cmd)
+    remove_file(tmp)
+    if code == -1 { fail("cannot run {cc}") }
+    if code != 0 { fail("the C compiler rejected Vow's output; this is a bug in Vow") }
+}
+
+/// Removes option `name` if it appears before the source file.
+vow flag(list: edit List<String>, name: String) -> Bool {
+    for i in 0..list.len() {
+        if list[i].len() >= 4 && list[i].has_at(list[i].len() - 4, ".vow") { return false }
+        if list[i] == name {
+            list.remove(i)
+            return true
+        }
+    }
+    false
+}
+
+vow main() uses Console, Env, File, Process {
+    var list = args()
+    let o = Options { debug: flag(edit list, "--debug"), track: flag(edit list, "--track-memory"), window: flag(edit list, "--window") }
+    if list.len() < 2 {
+        print(USAGE)
+        exit(if list.len() == 0 { 0 } else { 2 })
+    }
+    let file = list[1].clone()
+    when list[0] {
+        "check" => {
+            compile(file, false)
+            print("ok")
+        }
+        "emit-c" => print(compile(file, true))
+        "build" => {
+            var out = "{if file.len() > 4 && file.has_at(file.len() - 4, ".vow") { file.slice(0, file.len() - 4) } else { file.clone() }}{exe_suffix()}"
+            if list.len() > 2 {
+                if list[2] != "-o" { fail("unexpected argument `{list[2]}`") }
+                if list.len() < 4 { fail("`-o` needs a path") }
+                out = list[3].clone()
+            }
+            build(compile(file, true), out, o)
+            print("built {out}")
+        }
+        "run" => {
+            let dir = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))
+            let exe = "{dir}/vow-{process_id()}{exe_suffix()}"
+            build(compile(file, true), exe, o)
+            var cmd = [exe.clone()]
+            for i in 2..list.len() { cmd.push(list[i].clone()) }
+            let code = run_command(cmd)
+            remove_file(exe)
+            if code == -1 { fail("cannot run the program") }
+            exit(code)
+        }
+        _ => {
+            eprint(USAGE)
+            exit(2)
+        }
+    }
+}

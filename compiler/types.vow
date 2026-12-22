@@ -1,0 +1,392 @@
+// Types and the typed tree that later passes work on.
+
+import "parser.vow"
+
+/// A concrete type: a name plus type arguments. `Int` is the 64-bit integer.
+record Ty { name: String, args: List<Ty> }
+
+vow prim(name: String) -> Ty { Ty { name: name.clone(), args: [] } }
+vow is(t: Ty, name: String) -> Bool { t.name == name }
+vow is_int(t: Ty) -> Bool { int_bits(t.name) > 0 }
+/// Width of an integer type, or 0.
+vow int_bits(n: String) -> Int {
+    when n {
+        "Int" => 64, "I32" => 32, "I16" => 16, "I8" => 8
+        "U64" => 64, "U32" => 32, "U16" => 16, "U8" => 8
+        _ => 0
+    }
+}
+vow is_signed(n: String) -> Bool { n[0] == 'I' }
+
+/// Canonical name of a built-in type without arguments.
+vow builtin_type(n: String) -> Option<String> {
+    if n == "I64" { return Some("Int") }
+    if int_bits(n) > 0 || n == "Float" || n == "Bool" || n == "String" || n == "Unit" || n == "Never" { return Some(n.clone()) }
+    None
+}
+/// Built-in types that hold their argument behind a pointer. A `Task` is a
+/// running thread and its eventual result.
+vow is_pointer(n: String) -> Bool { n == "List" || n == "Box" || n == "Task" || n == "Channel" }
+
+vow is_fn(name: String) -> Bool { name.starts_with("vow:") }
+/// A type parameter, while a generic function itself is being checked.
+vow is_param(t: Ty) -> Bool { t.name[0] == '\'' }
+
+vow show(t: Ty) -> String { type_text(t.name, t.args.map(show)) }
+/// How a type is written in messages.
+vow type_text(n: String, a: List<String>) -> String {
+    if is_fn(n) {
+        var ps: List<String> = []
+        for i, m in modes(n) { ps.push("{mode_text(m)}{a[i]}") }
+        let last = a.len() - 1
+        let ret = if a[last] == "Unit" { "" } else { " -> {a[last]}" }
+        let es = effects(n)
+        let uses_ = if es.len() == 0 { "" } else { " uses {es.join(", ")}" }
+        return "vow({ps.join(", ")}){ret}{uses_}"
+    }
+    let name = if n[0] == '\'' { n.slice(1, n.len()) } else { n.clone() }
+    if a.len() == 0 { name } else { "{name}<{a.join(", ")}>" }
+}
+vow expr_text(t: TypeExpr) -> String { type_text(t.name, t.args.map(expr_text)) }
+vow mode_text(m: Mode) -> String { when m { Borrow => "", Mut => "edit ", Own => "take " } }
+/// Parameter modes of a function signature.
+vow modes(sig: String) -> List<Mode> {
+    var list: List<Mode> = []
+    var i = 4
+    while sig[i] != ':' {
+        list.push(if sig[i] == 'm' { Mut } else if sig[i] == 'o' { Own } else { Borrow })
+        i += 1
+    }
+    list
+}
+vow effects(sig: String) -> List<String> {
+    let at = sig.find(":", 4).unwrap_or(0) + 1
+    if at == sig.len() { [] } else { sig.slice(at, sig.len()).split(",") }
+}
+vow signature(ms: List<Mode>, es: List<String>) -> String {
+    let letters = ms.map(|m| when m { Borrow => "b", Mut => "m", Own => "o" })
+    "vow:{letters.join("")}:{es.join(",")}"
+}
+/// Replaces `Self` in a type.
+vow with_self(t: TypeExpr, me: TypeExpr) -> TypeExpr {
+    if t.name == "Self" { return TypeExpr { name: me.name.clone(), args: me.args.clone(), span: t.span } }
+    TypeExpr { name: t.name.clone(), args: t.args.map(|a| with_self(a, me)), span: t.span }
+}
+vow type_name_of(t: TypeExpr) -> String { if t.name == "I64" { "Int" } else { t.name.clone() } }
+vow same_type(a: TypeExpr, b: TypeExpr) -> Bool {
+    if type_name_of(a) != type_name_of(b) || a.args.len() != b.args.len() { return false }
+    for i, x in a.args { if !same_type(x, b.args[i]) { return false } }
+    true
+}
+vow fn_text(f: FnDecl) -> String {
+    let ps = f.params.map(|q| "{q.name}: {mode_text(q.mode)}{expr_text(q.ty)}")
+    let ret = when f.ret { Some(r) => " -> {expr_text(r)}", None => "" }
+    let uses_ = if f.effects.len() == 0 { "" } else { " uses {f.effects.join(", ")}" }
+    "vow {f.name}({ps.join(", ")}){ret}{uses_}"
+}
+vow depth(t: Ty) -> Int {
+    var d = 0
+    for a in t.args { d = max(d, depth(a)) }
+    d + 1
+}
+vow show_num(n: Num) -> String { if n.neg { "-{n.mag}" } else { "{n.mag}" } }
+
+vow fits(n: Num, ty: String) -> Bool {
+    let bits = int_bits(ty) as U64
+    if is_signed(ty) {
+        let half = (1 as U64) << (bits - 1)
+        return if n.neg { n.mag <= half } else { n.mag < half }
+    }
+    !n.neg && (bits == 64 || n.mag < (1 as U64) << bits)
+}
+
+choice LocalKind {
+    Owned
+    /// Pointer to a value someone else owns.
+    Ref
+    RefMut
+}
+record Local { name: String, ty: Ty, mutable: Bool, kind: LocalKind }
+
+record TExpr { kind: T, ty: Ty, span: Span }
+record TArg { mode: Mode, expr: TExpr }
+record TInit { field: Int, value: TExpr }
+record TArm { pat: TPat, body: TExpr }
+choice TPart { TPartLit(String), TPartExpr(TExpr) }
+
+choice T {
+    TInt(Num)
+    TFloat(String)
+    TBool(Bool)
+    TStr(String)
+    TInterp(List<TPart>)
+    TLocal(Int)
+    TField(Box<TExpr>, Int)
+    TIndex(Box<TExpr>, Box<TExpr>)
+    TDeref(Box<TExpr>)
+    TNeg(Box<TExpr>)
+    TNot(Box<TExpr>)
+    TBitNot(Box<TExpr>)
+    TBin(Op, Box<TExpr>, Box<TExpr>)
+    TCall(Int, List<TArg>)
+    /// Struct literal or enum variant.
+    TMake(Int, List<TInit>)
+    TList(List<TExpr>)
+    TIf(Box<TExpr>, Box<TExpr>, Option<Box<TExpr>>)
+    TMatch(Mode, Box<TExpr>, List<TArm>)
+    TBlock(List<TStmt>, Option<Box<TExpr>>)
+    TCast(Box<TExpr>, Bool)
+    TTry(Box<TExpr>)
+    /// Function instance and its arguments, all moved to the new thread.
+    TSpawn(Int, List<TArg>)
+    /// Calls a function value, which comes first in the list.
+    TApply(List<TArg>)
+    TClosure(Closure)
+    TReturn(Option<Box<TExpr>>)
+    TBreak
+    TContinue
+}
+record Closure {
+    /// `Own` closures hold what they capture. The others only live for one
+    /// call and point at it; `Mut` ones may change it.
+    mode: Mode
+    /// Locals from `first` up to `end` belong to the closure.
+    first: Int
+    end: Int
+    params: List<Int>
+    caps: List<Int>
+    ret: Ty
+    body: Box<TExpr>
+}
+choice TPat {
+    TpWild
+    TpBind(Int)
+    TpVariant(Int, List<TPat>, Ty)
+    TpInt(Num)
+    TpBool(Bool)
+    TpStr(String)
+}
+choice TStmt {
+    TsLet(Int, TExpr)
+    TsAssign(TExpr, Option<Op>, TExpr, Span)
+    TsWhile(TExpr, TExpr)
+    /// The flag marks a parallel loop.
+    TsRange(Int, TExpr, TExpr, TExpr, Bool)
+    /// Index local or -1, item local, mode, list, body, parallel.
+    TsEach(Int, Int, Mode, TExpr, TExpr, Bool)
+    TsExpr(TExpr)
+}
+record TFn {
+    decl: Int
+    cname: String
+    targs: List<Ty>
+    params: List<Int>
+    locals: List<Local>
+    ret: Ty
+    body: Option<TExpr>
+    requires_: List<TExpr>
+    ensures_: List<TExpr>
+    /// Local holding the return value inside `promises`.
+    result_: Int
+}
+
+record AdtField { name: String, ty: Ty }
+record AdtVariant { name: String, fields: List<AdtField> }
+record Adt { is_enum: Bool, variants: List<AdtVariant>, copy: Bool }
+
+vow is_place(e: TExpr) -> Bool {
+    when e.kind {
+        TLocal(_) => true
+        TField(_, _) => true
+        TIndex(_, _) => true
+        TDeref(_) => true
+        _ => false
+    }
+}
+vow mk(kind: take T, ty: take Ty, span: Span) -> TExpr { TExpr { kind: kind, ty: ty, span: span } }
+
+record VariantRef { adt: String, index: Int }
+
+/// Every declaration. It never changes once checking starts.
+record Program {
+    adts: List<AdtDecl>
+    adt_ix: Map<String, Int>
+    fns: List<FnDecl>
+    fn_ix: Map<String, List<Int>>
+    variants: Map<String, List<VariantRef>>
+    consts: List<ConstDecl>
+    const_ix: Map<String, Int>
+    pacts: List<PactDecl>
+    pact_ix: Map<String, Int>
+    keeps_: List<KeepDecl>
+}
+
+vow declare(items: take List<Item>, errs: edit List<Diag>) -> Program {
+    var p = Program { adts: [], adt_ix: new_map(), fns: [], fn_ix: new_map(), variants: new_map(), consts: [], const_ix: new_map(), pacts: [], pact_ix: new_map(), keeps_: [] }
+    var keeps_: List<KeepDecl> = []
+    var rest = items
+    rest.reverse()
+    while true {
+        when rest.pop() {
+            Some(IFn(f)) => p.declare_fn(f, edit errs)
+            Some(IAdt(a)) => {
+                if p.adt_ix.contains(a.name) || is_some(builtin_type(a.name)) || is_pointer(a.name) {
+                    errs.push(Diag { span: a.span, msg: "type `{a.name}` is already defined", help: "" })
+                } else {
+                    if a.is_enum {
+                        for i in 0..a.variants.len() {
+                            let r = VariantRef { adt: a.name.clone(), index: i }
+                            when p.variants.index_of(a.variants[i].name) {
+                                Some(k) => p.variants.values[k].push(r)
+                                None => p.variants.insert(a.variants[i].name.clone(), [r])
+                            }
+                        }
+                    }
+                    p.adt_ix.insert(a.name.clone(), p.adts.len())
+                    p.adts.push(a)
+                }
+            }
+            Some(IConst(c)) => {
+                if p.const_ix.contains(c.name) {
+                    errs.push(Diag { span: c.span, msg: "constant `{c.name}` is already defined", help: "" })
+                }
+                p.const_ix.insert(c.name.clone(), p.consts.len())
+                p.consts.push(c)
+            }
+            Some(IImport(_, _)) => {}
+            Some(IPact(d)) => {
+                when declare_pact(edit p, d, edit errs) { Ok(_) => {}, Err(e) => errs.push(e) }
+            }
+            Some(IKeep(k)) => keeps_.push(k)
+            None => break
+        }
+    }
+    for k in keeps_ {
+        when declare_keep(edit p, k, edit errs) { Ok(_) => {}, Err(e) => errs.push(e) }
+    }
+    for f in p.fns {
+        for b in f.bounds {
+            if !p.pact_ix.contains(b.pact_) {
+                when no_pact(p, b.span, b.pact_) { Ok(_) => {}, Err(e) => errs.push(e) }
+            }
+        }
+    }
+    p
+}
+vow no_pact(p: Program, span: Span, name: String) -> Result<Unit, Diag> { unknown(span, "pact", name, p.pact_ix.keys) }
+
+/// A pact's functions are generic over `Self`, so any type may use them as
+/// long as it keeps the pact. Its own versions are more specific and win.
+vow declare_pact(p: edit Program, d: take PactDecl, errs: edit List<Diag>) -> Result<Unit, Diag> {
+    if p.pact_ix.contains(d.name) { return err(d.span, "pact `{d.name}` is already defined") }
+    for f in d.fns {
+        if f.params.len() == 0 || f.params[0].ty.name != "Self" {
+            return err_help(f.span, "the first parameter of `{f.name}` must be `Self`", "a call finds the right version by the type of its first argument")
+        }
+        var g = f.clone()
+        g.generics = ["Self"]
+        g.bounds = [Bound { param: "Self", pact_: d.name.clone(), span: f.span }]
+        let before = errs.len()
+        declare_fn(edit p, g, edit errs)
+        if errs.len() > before { return Ok(unit()) }
+    }
+    p.pact_ix.insert(d.name.clone(), p.pacts.len())
+    p.pacts.push(d)
+    Ok(unit())
+}
+vow declare_keep(p: edit Program, given: KeepDecl, errs: edit List<Diag>) -> Result<Unit, Diag> {
+    var k = given.clone()
+    let d = when p.pact_ix.get(k.pact_) { Some(i) => p.pacts[i].clone(), None => return no_pact(p, k.span, k.pact_) }
+    if k.ty.name == "I64" { k.ty.name = "Int" }
+    let n = k.ty.name.clone()
+    let arity = when p.adt_ix.get(n) {
+        Some(i) => p.adts[i].generics.len()
+        None => if is_pointer(n) { 1 } else if is_some(builtin_type(n)) { 0 } else { return unknown(k.ty.span, "type", n, p.adt_ix.keys) }
+    }
+    if arity != k.generics.len() { return err(k.ty.span, "`{n}` takes {arity} type argument(s), found {k.generics.len()}") }
+    for g in k.generics {
+        if is_some(builtin_type(g)) || (k.span.file > 0 && p.adt_ix.contains(g)) {
+            return err_help(k.ty.span, "`{g}` is a type, but this needs a type parameter", "a pact is kept for every `{n}`, for example: {n}<T: {d.name}> keeps {d.name} \{ ... \}")
+        }
+    }
+    if p.keeps_.any(|o| o.pact_ == d.name && o.ty.name == n) { return err(k.ty.span, "`{n}` already keeps `{d.name}`") }
+    for f in d.fns {
+        if f.kind == Required && !k.fns.any(|g| g.name == f.name) {
+            return err_help(k.ty.span, "`{n}` does not define `{f.name}`, which `{d.name}` requires", "add `{fn_text(f)}`")
+        }
+    }
+    for f in k.fns {
+        let want = when d.fns.position(|g| g.name == f.name) {
+            Some(i) => d.fns[i].clone()
+            None => return err(f.span, "`{f.name}` is not part of `{d.name}`")
+        }
+        var g = f.clone()
+        for q in edit g.params { q.ty = with_self(q.ty, k.ty) }
+        g.ret = when f.ret { Some(r) => Some(with_self(r, k.ty)), None => None }
+        var ok = g.params.len() == want.params.len() && same_type(result_type(f, k.ty), result_type(want, k.ty))
+        if ok {
+            for i, q in want.params { ok = ok && q.mode == g.params[i].mode && same_type(g.params[i].ty, with_self(q.ty, k.ty)) }
+        }
+        if !ok || !g.effects.all(|e| want.effects.contains(e)) {
+            return err_help(f.span, "`{f.name}` does not fit the pact `{d.name}`", "the pact says `{fn_text(want)}`")
+        }
+        g.generics = k.generics.clone()
+        g.bounds = k.bounds.clone()
+        g.self_ty = Some(k.ty.clone())
+        let before = errs.len()
+        declare_fn(edit p, g, edit errs)
+        if errs.len() > before { return Ok(unit()) }
+    }
+    p.keeps_.push(k)
+    Ok(unit())
+}
+vow result_type(f: FnDecl, me: TypeExpr) -> TypeExpr {
+    when f.ret { Some(r) => with_self(r, me), None => TypeExpr { name: "Unit", args: [], span: f.span } }
+}
+/// What an overload is chosen by: the name of its first parameter's type.
+vow overload_key(f: FnDecl) -> String {
+    if f.params.len() == 0 { return "" }
+    if f.generics.contains(f.params[0].ty.name) { "*" } else { f.params[0].ty.name.clone() }
+}
+vow declare_fn(p: edit Program, f: take FnDecl, errs: edit List<Diag>) {
+    let group = when p.fn_ix.get(f.name) { Some(g) => g, None => [] }
+    let key = overload_key(f)
+    for g in group {
+        if overload_key(p.fns[g]) == key {
+            errs.push(Diag { span: f.span, msg: "function `{f.name}` is already defined", help: "functions may share a name only if their first parameters have different types" })
+            return
+        }
+    }
+    var all = group
+    all.push(p.fns.len())
+    p.fn_ix.insert(f.name.clone(), all)
+    p.fns.push(f)
+}
+
+vow distance(a: String, b: String) -> Int {
+    var row: List<Int> = []
+    for i in 0..b.len() + 1 { row.push(i) }
+    for i in 0..a.len() {
+        var diag = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = if a[i] == b[j] { 0 } else { 1 }
+            let v = min(min(diag + change, row[j] + 1), row[j + 1] + 1)
+            diag = row[j + 1]
+            row[j + 1] = v
+        }
+    }
+    row[b.len()]
+}
+vow unknown<X>(span: Span, what: String, n: String, names: List<String>) -> Result<X, Diag> {
+    var best = 3
+    var pick = ""
+    for c in names {
+        let d = distance(n, c)
+        if d <= 2 && d < c.len() && (d < best || (d == best && c < pick)) {
+            best = d
+            pick = c.clone()
+        }
+    }
+    err_help(span, "unknown {what} `{n}`", if best < 3 { "did you mean `{pick}`?" } else { "" })
+}

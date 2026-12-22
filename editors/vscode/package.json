@@ -1,0 +1,109 @@
+{
+  "name": "vow-language",
+  "displayName": "Vow",
+  "description": "Vow language support: highlighting, snippets, errors as you save, and a Run button.",
+  "version": "0.3.0",
+  "publisher": "vow",
+  "private": true,
+  "license": "MIT",
+  "icon": "images/vow.png",
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:vow"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Checking and running need a trusted workspace.",
+      "restrictedConfigurations": [
+        "vow.path"
+      ]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "vow",
+        "aliases": [
+          "Vow"
+        ],
+        "extensions": [
+          ".vow"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./images/vow-file.png",
+          "dark": "./images/vow-file.png"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vow",
+        "scopeName": "source.vow",
+        "path": "./syntaxes/vow.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "vow",
+        "path": "./snippets/vow.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vow.run",
+        "title": "Run File",
+        "category": "Vow",
+        "icon": "$(play)"
+      },
+      {
+        "command": "vow.check",
+        "title": "Check File",
+        "category": "Vow"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "vow.run",
+          "when": "resourceLangId == vow",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "vow.run",
+          "when": "resourceLangId == vow"
+        },
+        {
+          "command": "vow.check",
+          "when": "resourceLangId == vow"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Vow",
+      "properties": {
+        "vow.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to the vow compiler. Leave empty to find it on PATH, or where windows/install.ps1 registered it."
+        },
+        "vow.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show compiler errors when a Vow file is opened or saved."
+        }
+      }
+    }
+  }
+}

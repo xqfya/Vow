@@ -1,0 +1,1188 @@
+// Typed tree -> C. The C compiler then does the heavy optimisation.
+//
+// Ownership at run time: every owned value sits in a C variable registered in
+// the scope that must free it. Moving a named variable zeroes it, and freeing
+// a zeroed value is a no-op, so conditional moves need no extra flags.
+
+import "borrow.vow"
+
+const RUNTIME: String = embed("../src/runtime.h")
+/// Only programs that use the network, processes or windows get this part.
+const SYSTEM: String = embed("../src/system.h")
+const BUILTINS: String = embed("../lib/builtins.txt")
+
+record Source {
+    path: String
+    text: String
+    /// Byte offset where each line starts.
+    lines: List<Int>
+}
+vow new_source(path: String, text: String) -> Source {
+    var lines = [0]
+    for i in 0..text.len() { if text[i] == '\n' { lines.push(i + 1) } }
+    Source { path: path.clone(), text: text.clone(), lines: lines }
+}
+/// Line and column, both from 1; columns count characters.
+record Position { line: Int, col: Int }
+vow position(s: Source, at: Int) -> Position {
+    var lo = 0
+    var hi = s.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if s.lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    var col = 1
+    for i in s.lines[lo]..min(at, s.text.len()) { if s.text[i] & 0xC0 != 0x80 { col += 1 } }
+    Position { line: lo + 1, col: col }
+}
+
+record Drop { name: String, ty: Ty }
+/// `loop_id` is 0 unless the scope is a loop body.
+record Scope { drops: List<Drop>, loop_id: Int }
+
+/// A place whose indices are evaluated but whose bounds are not yet checked.
+choice Place {
+    PlVar(String)
+    PlField(Box<Place>, Int)
+    PlIndex(Box<Place>, String, String)
+    PlDeref(Box<Place>)
+}
+
+record Helper { kind: String, ty: Ty }
+
+/// Everything code generation reads but never changes.
+record Input { p: Program, fns: List<TFn>, srcs: List<Source> }
+
+record Gen {
+    c: Checker
+    types: String
+    protos: String
+    out: String
+    done: Map<Ty, Bool>
+    /// How many type definitions are unfinished.
+    nest: Int
+    /// Types only used through pointers so far, defined once `nest` is 0.
+    later: List<Ty>
+    /// Functions made from parallel loop bodies and `spawn`.
+    threads: String
+    /// Locals below this id live outside the current parallel loop body...
+    outside: Int
+    /// ...and these are the ones it uses, reached through `e`.
+    captured: List<Int>
+    /// `e` holds the variables themselves, not pointers to them.
+    by_value: Bool
+    /// Result type of the C function being written.
+    ret: Ty
+    helpers: Map<Helper, Bool>
+    queue: List<Helper>
+    n: Int
+    scopes: List<Scope>
+    /// The function being generated.
+    f: Int
+}
+
+vow line(g: edit Gen, s: String) {
+    g.out += s
+    g.out.push('\n')
+}
+
+vow mangle(t: Ty) -> String {
+    var s = t.name.replace_all(":", "_").replace_all(",", "_")
+    for a in t.args { s += "${mangle(a)}" }
+    s
+}
+vow c_str(b: String) -> String {
+    var s = "\""
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\\' || c == '?' {
+            s.push('\\')
+            s.push(c)
+        } else if c >= 32 && c <= 126 {
+            s.push(c)
+        } else {
+            s.push('\\')
+            s.push('0' + (c >> 6))
+            s.push('0' + (c >> 3 & 7))
+            s.push('0' + (c & 7))
+        }
+    }
+    s.push('"')
+    s
+}
+
+vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
+    var g = Gen {
+        c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0
+    }
+    for i in 0..x.fns.len() { gen_fn(x, edit g, i, x.fns[i]) }
+    when main {
+        Some(m) => gen_main(x, edit g, x.fns[m])
+        None => {}
+    }
+    while true {
+        when g.queue.pop() {
+            Some(h) => helper_body(x, edit g, h.kind, h.ty)
+            None => break
+        }
+    }
+    let system = if g.out.contains("sys_") { SYSTEM } else { "" }
+    [RUNTIME, system, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
+}
+vow gen_main(x: Input, g: edit Gen, f: TFn) {
+    g.line("int main(int argc, char **argv) \{\n  vow_init(argc, argv);")
+    if f.ret.is("Unit") {
+        g.line("  {f.cname}();\n  vow_leaks();\n  fflush(stdout);\n  return 0;\n\}")
+        return
+    }
+    let t = c_type(x, edit g, f.ret)
+    let d = helper(x, edit g, "drop", f.ret)
+    g.line("  {t} r = {f.cname}();\n  int code = 0;\n  fflush(stdout);")
+    g.line("  if (r.tag == 1) \{ code = 1; fputs(\"error: \", stderr); vow_print(stderr, &r.v1.f0); \}")
+    g.line("  {d}(&r);\n  vow_leaks();\n  return code;\n\}")
+}
+
+vow copies(x: Input, g: edit Gen, t: Ty) -> Bool { is_copy(x.p, edit g.c, t) }
+
+// ---- types ----
+
+vow c_type(x: Input, g: edit Gen, t: Ty) -> String {
+    if t.is_int() { return "{if is_signed(t.name) { "" } else { "u" }}int{int_bits(t.name)}_t" }
+    when t.name {
+        "Float" => return "double"
+        "Bool" => return "bool"
+        "String" => return "Str"
+        "Unit" => return "Unit"
+        "Never" => return "Unit"
+        _ => {}
+    }
+    if is_fn(t.name) { return "Fn" }
+    let n = "T${mangle(t)}"
+    if !g.done.contains(t) {
+        g.done.insert(t.clone(), true)
+        g.nest += 1
+        define(x, edit g, t, n)
+        g.nest -= 1
+        while g.nest == 0 {
+            when g.later.pop() {
+                Some(l) => c_type(x, edit g, l)
+                None => break
+            }
+        }
+    }
+    n
+}
+vow define(x: Input, g: edit Gen, t: Ty, n: String) {
+    if t.is("Channel") {
+        g.types += "typedef struct {n} \{ Chan *ptr; \} {n};\n"
+        g.later.push(t.args[0].clone())
+        return
+    }
+    if is_pointer(t.name) {
+        // The element may still be incomplete here; a pointer is enough.
+        let e = t.args[0].clone()
+        let en = if is_pointer(e.name) || is_adt(x.p, e) { "struct T${mangle(e)}" } else { c_type(x, edit g, e) }
+        let extra = if t.is("List") { " int64_t len, cap;" } else if t.is("Task") { " pthread_t thread;" } else { "" }
+        g.types += "typedef struct {n} \{ {en} *ptr;{extra} \} {n};\n"
+        g.later.push(e)
+        return
+    }
+    let a = adt(x.p, edit g.c, t)
+    let is_enum = g.c.adts[a].is_enum
+    var s = "typedef struct {n} \{"
+    if is_enum { s += " int32_t tag; union \{" }
+    for i in 0..g.c.adts[a].variants.len() {
+        if is_enum { s += " struct \{" }
+        for j in 0..g.c.adts[a].variants[i].fields.len() {
+            let ft = g.c.adts[a].variants[i].fields[j].ty.clone()
+            s += " {c_type(x, edit g, ft)} f{j};"
+        }
+        if is_enum { s += " \} v{i};" }
+    }
+    if is_enum { s += " \};" }
+    g.types += "{s} \} {n};\n"
+}
+
+// ---- per-type helpers: drop, clone, eq, show, hash ----
+
+vow helper(x: Input, g: edit Gen, k: String, t: Ty) -> String {
+    if t.is("String") {
+        return when k {
+            "show" => "show_quoted"
+            "hash" => "hash_bytes"
+            _ => "str_{k}"
+        }
+    }
+    let h = Helper { kind: k.clone(), ty: t.clone() }
+    if !g.helpers.contains(h) {
+        let sig = helper_sig(x, edit g, k, t)
+        g.protos += "{sig};\n"
+        g.queue.push(h.clone())
+        g.helpers.insert(h, true)
+    }
+    "{k}${mangle(t)}"
+}
+vow helper_sig(x: Input, g: edit Gen, k: String, t: Ty) -> String {
+    let c = c_type(x, edit g, t)
+    let n = "{k}${mangle(t)}"
+    when k {
+        "drop" => "static void {n}({c} *a)"
+        "clone" => "static {c} {n}(const {c} *a)"
+        "eq" => "static bool {n}(const {c} *a, const {c} *b)"
+        "show" => "static void {n}(Str *o, const {c} *a)"
+        _ => "static uint64_t {n}(uint64_t h, const {c} *a)"
+    }
+}
+/// C statement applying helper `k` to the field expression `a` (and `b`).
+vow apply(x: Input, g: edit Gen, k: String, t: Ty, a: String, b: String) -> String {
+    if (k == "drop" || k == "clone") && copies(x, edit g, t) {
+        return if k == "drop" { "" } else { "{b} = {a};" }
+    }
+    let h = helper(x, edit g, k, t)
+    when k {
+        "drop" => "{h}(&{a});"
+        "clone" => "{b} = {h}(&{a});"
+        "eq" => "if (!{h}(&{a}, &{b})) return false;"
+        "show" => "{h}(o, &{a});"
+        _ => "h = {h}(h, &{a});"
+    }
+}
+vow put(s: String) -> String { "str_put(o, {c_str(s)}, {s.len()});" }
+
+vow helper_body(x: Input, g: edit Gen, k: String, t: Ty) {
+    let sig = helper_sig(x, edit g, k, t)
+    let b = if t.is("List") {
+        list_helper(x, edit g, k, t, t.args[0])
+    } else if t.is("Box") {
+        box_helper(x, edit g, k, t, t.args[0])
+    } else if is_pointer(t.name) {
+        thread_helper(x, edit g, k, t.is("Task"), t.args[0])
+    } else if is_fn(t.name) {
+        when k {
+            "drop" => "if (a->drop) a->drop(a->env);\n"
+            "eq" => "return a->code == b->code && a->env == b->env;\n"
+            "show" => "{put("vow")}\n"
+            _ => "return hash_mix(hash_mix(h, (uintptr_t)a->code), (uintptr_t)a->env);\n"
+        }
+    } else if is_adt(x.p, t) {
+        adt_helper(x, edit g, k, t)
+    } else {
+        prim_helper(k, t)
+    }
+    g.line("{sig} \{\n{b}\}")
+}
+vow list_helper(x: Input, g: edit Gen, k: String, t: Ty, e: Ty) -> String {
+    let et = c_type(x, edit g, e)
+    let el = apply(x, edit g, k, e, "a->ptr[i]", if k == "clone" { "r.ptr[i]" } else { "b->ptr[i]" })
+    let each = "for (int64_t i = 0; i < a->len; i++) \{ {el} \}"
+    when k {
+        "drop" => "{if el == "" { "" } else { "{each}\n" }}vow_free(a->ptr);\n"
+        "clone" => {
+            let c = c_type(x, edit g, t)
+            var b = "{c} r = \{0\};\nif (!a->len) return r;\nr.ptr = vow_alloc(a->len * sizeof({et})); r.len = r.cap = a->len;\n"
+            if copies(x, edit g, e) { b += "memcpy(r.ptr, a->ptr, a->len * sizeof({et}));\n" } else { b += "{each}\n" }
+            "{b}return r;\n"
+        }
+        "eq" => "if (a->len != b->len) return false;\n{each}\nreturn true;\n"
+        "show" => "{put("[")}\nfor (int64_t i = 0; i < a->len; i++) \{ if (i) {put(", ")} {el} \}\n{put("]")}\n"
+        _ => "{each}\nreturn hash_mix(h, a->len);\n"
+    }
+}
+vow box_helper(x: Input, g: edit Gen, k: String, t: Ty, e: Ty) -> String {
+    let et = c_type(x, edit g, e)
+    let el = apply(x, edit g, k, e, "a->ptr[0]", if k == "clone" { "r.ptr[0]" } else { "b->ptr[0]" })
+    when k {
+        "drop" => "if (!a->ptr) return;\n{el}\nvow_free(a->ptr);\n"
+        "clone" => "{c_type(x, edit g, t)} r = \{vow_alloc(sizeof({et}))\};\n{el}\nreturn r;\n"
+        "eq" => "{el}\nreturn true;\n"
+        "show" => "{el}\n"
+        _ => "{el}\nreturn h;\n"
+    }
+}
+vow thread_helper(x: Input, g: edit Gen, k: String, task: Bool, e: Ty) -> String {
+    let et = c_type(x, edit g, e)
+    when k {
+        "drop" => {
+            let el = apply(x, edit g, k, e, if task { "a->ptr[0]" } else { "v" }, "")
+            if task {
+                "if (!a->ptr) return;\npthread_join(a->thread, 0);\n{el}\nvow_free(a->ptr);\n"
+            } else {
+                "if (!a->ptr || !chan_release(a->ptr)) return;\n{et} v;\nwhile (chan_take(a->ptr, &v)) \{ {el} \}\nchan_free(a->ptr);\n"
+            }
+        }
+        "clone" => "atomic_fetch_add(&a->ptr->refs, 1);\nreturn *a;\n"
+        "eq" => "return a->ptr == b->ptr;\n"
+        "show" => "{put(if task { "Task" } else { "Channel" })}\n"
+        _ => "return hash_mix(h, (uintptr_t)a->ptr);\n"
+    }
+}
+vow adt_helper(x: Input, g: edit Gen, k: String, t: Ty) -> String {
+    let i = adt(x.p, edit g.c, t)
+    let a = g.c.adts[i].clone()
+    var b = ""
+    if k == "clone" { b += "{c_type(x, edit g, t)} r = *a;\n" }
+    if a.is_enum {
+        if k == "eq" { b += "if (a->tag != b->tag) return false;\n" }
+        if k == "hash" { b += "h = hash_mix(h, a->tag);\n" }
+        b += "switch (a->tag) \{\n"
+    }
+    for i in 0..a.variants.len() {
+        let pre = if a.is_enum { "v{i}." } else { "" }
+        if a.is_enum { b += "case {i}: \{\n" }
+        let n = a.variants[i].fields.len()
+        if k == "show" {
+            b += "{put(a.variants[i].name)}\n"
+            if n > 0 { b += "{put(if a.is_enum { "(" } else { " \{ " })}\n" }
+        }
+        for j in 0..n {
+            if k == "show" {
+                let label = if a.is_enum { "" } else { "{a.variants[i].fields[j].name}: " }
+                b += "{put("{if j > 0 { ", " } else { "" }}{label}")}\n"
+            }
+            let to = if k == "clone" { "r.{pre}f{j}" } else { "b->{pre}f{j}" }
+            b += "{apply(x, edit g, k, a.variants[i].fields[j].ty, "a->{pre}f{j}", to)}\n"
+        }
+        if k == "show" && n > 0 { b += "{put(if a.is_enum { ")" } else { " \}" })}\n" }
+        if a.is_enum { b += "break; \}\n" }
+    }
+    if a.is_enum { b += "\}\n" }
+    when k {
+        "clone" => b += "return r;\n"
+        "eq" => b += "return true;\n"
+        "hash" => b += "return h;\n"
+        _ => {}
+    }
+    b
+}
+vow prim_helper(k: String, t: Ty) -> String {
+    when k {
+        "eq" => "return *a == *b;\n"
+        "clone" => "return *a;\n"
+        "hash" => {
+            if t.is("Float") {
+                "double d = *a == 0 ? 0 : *a; uint64_t u; memcpy(&u, &d, 8); return hash_mix(h, u);\n"
+            } else {
+                "return hash_mix(h, (uint64_t)*a);\n"
+            }
+        }
+        "show" => {
+            if t.is_int() {
+                if is_signed(t.name) { "show_i(o, *a);\n" } else { "show_u(o, *a);\n" }
+            } else if t.is("Float") {
+                "show_f(o, *a);\n"
+            } else if t.is("Bool") {
+                "if (*a) str_put(o, \"true\", 4); else str_put(o, \"false\", 5);\n"
+            } else {
+                "str_put(o, \"()\", 2);\n"
+            }
+        }
+        _ => ""
+    }
+}
+
+// ---- functions ----
+
+vow local_ref(x: Input, g: edit Gen, l: Int) -> String {
+    if l < g.outside {
+        if !g.captured.contains(l) { g.captured.push(l) }
+        return if g.by_value { "(e->x{l})" } else { "(*e->x{l})" }
+    }
+    if x.fns[g.f].locals[l].kind == Owned { "x{l}" } else { "(*x{l})" }
+}
+/// Source location as a C string.
+vow at(x: Input, s: Span) -> String {
+    let q = position(x.srcs[s.file], s.start)
+    c_str("{x.srcs[s.file].path}:{q.line}:{q.col}")
+}
+
+vow gen_fn(x: Input, g: edit Gen, i: Int, f: TFn) {
+    g.f = i
+    let ret = c_type(x, edit g, f.ret)
+    var list: List<String> = []
+    for q in f.params {
+        let t = c_type(x, edit g, f.locals[q].ty)
+        list.push(when f.locals[q].kind {
+            Owned => "{t} x{q}"
+            Ref => "const {t} *x{q}"
+            RefMut => "{t} *restrict x{q}"
+        })
+    }
+    let ps = if list.len() == 0 { "void" } else { list.join(", ") }
+    let name = x.p.fns[f.decl].name.clone()
+    when x.p.fns[f.decl].kind {
+        Extern => {
+            g.protos += "extern {if f.ret.is("Unit") { "void" } else { ret.clone() }} {f.cname}({ps});\n"
+            return
+        }
+        Builtin => {
+            g.protos += "static inline {ret} {f.cname}({ps});\n"
+            let b = builtin_body(x, edit g, f, name, ret)
+            g.line("static inline {ret} {f.cname}({ps}) \{ {b} \}")
+            return
+        }
+        _ => {}
+    }
+    g.ret = f.ret.clone()
+    g.line("/* {name} */")
+    g.protos += "static {ret} {f.cname}({ps});\n"
+    let has_ensures = f.ensures_.len() > 0
+    let inner = if has_ensures { "{f.cname}_body" } else { f.cname.clone() }
+    g.line("static {ret} {inner}({ps}) \{")
+    g.scopes = [Scope { drops: [], loop_id: 0 }]
+    for q in f.params { if f.locals[q].kind == Owned { own_it(x, edit g, "x{q}", f.locals[q].ty) } }
+    for e in f.requires_ { gen_contract(x, edit g, e, "a `expects` condition was not met by the caller") }
+    when f.body {
+        Some(body) => {
+            let v = val(x, edit g, body)
+            if body.ty.is("Never") {
+                g.line("__builtin_unreachable();")
+            } else {
+                consume(edit g, v)
+                leave(x, edit g, 0)
+                g.line("return {v};")
+            }
+        }
+        None => {}
+    }
+    g.line("\}")
+    if !has_ensures { return }
+    g.line("static {ret} {f.cname}({ps}) \{")
+    var names: List<String> = []
+    for q in f.params { names.push("x{q}") }
+    let by_value = f.locals[f.result_].kind == Owned
+    let r = if by_value { "x{f.result_}" } else { "r_" }
+    g.line("{ret} {r} = {inner}({names.join(", ")});")
+    if !by_value { g.line("const {ret} *x{f.result_} = &r_;") }
+    g.scopes = [Scope { drops: [], loop_id: 0 }]
+    for e in f.ensures_ { gen_contract(x, edit g, e, "a `promises` condition was broken") }
+    g.line("return {r};\n\}")
+}
+vow gen_contract(x: Input, g: edit Gen, e: TExpr, msg: String) {
+    open(edit g)
+    let v = val(x, edit g, e)
+    g.line("if (UNLIKELY(!{v})) vow_panic({at(x, e.span)}, {c_str(msg)});")
+    close(x, edit g)
+}
+
+/// Fills in the C template for a builtin; see lib/builtins.txt.
+vow builtin_body(x: Input, g: edit Gen, f: TFn, name: String, ret: String) -> String {
+    let t = if f.targs.len() > 0 { f.targs[0].clone() } else { prim("Unit") }
+    let ct = c_type(x, edit g, t)
+    var keys: List<String> = []
+    if name == "clone" && copies(x, edit g, t) { keys.push("clone.copy") }
+    if f.params.len() > 0 && f.locals[f.params[0]].ty.is("List") { keys.push("{name}.list") }
+    keys.push(name.clone())
+    var b = ""
+    for k in keys {
+        if b == "" {
+            when BUILTINS.find("\n{k}: ", 0) {
+                Some(i) => {
+                    let start = i + k.len() + 3
+                    b = BUILTINS.slice(start, BUILTINS.find("\n", start).unwrap_or(BUILTINS.len()))
+                }
+                None => {}
+            }
+        }
+    }
+    if b == "" { panic("builtin `{name}` has no implementation") }
+    if b.contains("@CLONE") { b = b.replace_all("@CLONE", helper(x, edit g, "clone", t)) }
+    if b.contains("@HASH") { b = b.replace_all("@HASH", helper(x, edit g, "hash", t)) }
+    if b.contains("@DROP") { b = b.replace_all("@DROP", apply(x, edit g, "drop", t, "x0->ptr[i]", "")) }
+    let by_ptr = f.params.len() > 0 && f.locals[f.params[0]].kind != Owned
+    b.replace_all("@T", ct).replace_all("@R", ret).replace_all("@M", c_str(name)).replace_all("@P", if by_ptr { "x0" } else { "&x0" })
+}
+
+// ---- scopes ----
+
+vow fresh(g: edit Gen) -> String {
+    g.n += 1
+    "t{g.n}"
+}
+/// Makes the current scope responsible for freeing `name`.
+vow own_it(x: Input, g: edit Gen, name: String, t: Ty) {
+    if copies(x, edit g, t) { return }
+    let last = g.scopes.len() - 1
+    g.scopes[last].drops.push(Drop { name: name.clone(), ty: t.clone() })
+}
+/// Ownership of a temporary has passed to someone else.
+vow consume(g: edit Gen, name: String) {
+    for s in edit g.scopes {
+        var i = 0
+        while i < s.drops.len() {
+            if s.drops[i].name == name { s.drops.remove(i) } else { i += 1 }
+        }
+    }
+}
+vow open(g: edit Gen) {
+    g.line("\{")
+    g.scopes.push(Scope { drops: [], loop_id: 0 })
+}
+vow close(x: Input, g: edit Gen) {
+    let last = g.scopes.len() - 1
+    leave(x, edit g, last)
+    g.scopes.pop()
+    g.line("\}")
+}
+/// Emits frees for all scopes from `depth` inwards.
+vow leave(x: Input, g: edit Gen, depth: Int) {
+    var i = g.scopes.len()
+    while i > depth {
+        i -= 1
+        var j = g.scopes[i].drops.len()
+        while j > 0 {
+            j -= 1
+            let d = g.scopes[i].drops[j].clone()
+            let s = apply(x, edit g, "drop", d.ty, d.name, "")
+            g.line(s)
+        }
+    }
+}
+/// Stores the C expression `v` in a new temporary owned by this scope.
+vow temp(x: Input, g: edit Gen, t: Ty, v: String) -> String {
+    let n = fresh(edit g)
+    let c = c_type(x, edit g, t)
+    g.line("{c} {n} = {v};")
+    own_it(x, edit g, n, t)
+    n
+}
+
+// ---- places ----
+
+vow prepare(x: Input, g: edit Gen, e: TExpr) -> Place {
+    when e.kind {
+        TLocal(l) => PlVar(local_ref(x, edit g, l))
+        TField(b, i) => PlField(box(prepare(x, edit g, *b)), i)
+        TDeref(b) => PlDeref(box(prepare(x, edit g, *b)))
+        TIndex(b, i) => {
+            let q = prepare(x, edit g, *b)
+            let i = val(x, edit g, *i)
+            PlIndex(box(q), i, at(x, e.span))
+        }
+        _ => {
+            var v = val(x, edit g, e)
+            if copies(x, edit g, e.ty) { v = temp(x, edit g, e.ty, v) }
+            PlVar(v)
+        }
+    }
+}
+vow finish(g: edit Gen, q: Place) -> String {
+    when q {
+        PlVar(v) => v.clone()
+        PlField(b, i) => "{finish(edit g, *b)}.f{i}"
+        PlDeref(b) => "(*{finish(edit g, *b)}.ptr)"
+        PlIndex(b, i, loc) => {
+            let base = finish(edit g, *b)
+            g.line("BOUNDS({i}, {base}.len, {loc});")
+            "{base}.ptr[{i}]"
+        }
+    }
+}
+/// The C lvalue for a borrowed expression.
+vow lvalue(x: Input, g: edit Gen, e: TExpr) -> String {
+    let q = prepare(x, edit g, e)
+    finish(edit g, q)
+}
+/// First half of passing an argument; `finish` is the second. All arguments
+/// go through the first half before any goes through the second.
+vow begin_arg(x: Input, g: edit Gen, m: Mode, e: TExpr) -> Place {
+    if m == Own { PlVar(val(x, edit g, e)) } else { prepare(x, edit g, e) }
+}
+
+// ---- statements ----
+
+vow gen_stmt(x: Input, g: edit Gen, s: TStmt) {
+    when s {
+        TsLet(l, e) => {
+            let c = c_type(x, edit g, e.ty)
+            g.line("{c} x{l};")
+            open(edit g)
+            let v = val(x, edit g, e)
+            consume(edit g, v)
+            g.line("x{l} = {v};")
+            close(x, edit g)
+            own_it(x, edit g, "x{l}", e.ty)
+        }
+        TsExpr(e) => {
+            open(edit g)
+            if is_place(e) {
+                lvalue(x, edit g, e)
+            } else {
+                let v = val(x, edit g, e)
+                if copies(x, edit g, e.ty) { g.line("(void){v};") }
+            }
+            close(x, edit g)
+        }
+        TsAssign(q, op, v, span) => {
+            open(edit g)
+            gen_assign(x, edit g, q, op, v, span)
+            close(x, edit g)
+        }
+        TsWhile(cond, b) => {
+            let id = loop_start(edit g, "for (;;) \{")
+            let t = fresh(edit g)
+            g.line("bool {t};")
+            open(edit g)
+            let v = val(x, edit g, cond)
+            g.line("{t} = {v};")
+            close(x, edit g)
+            g.line("if (!{t}) break;")
+            loop_end(x, edit g, id, b)
+        }
+        TsRange(l, a, z, b, par) => {
+            open(edit g)
+            let v = val(x, edit g, a)
+            let w = val(x, edit g, z)
+            let c = c_type(x, edit g, a.ty)
+            let i = fresh(edit g)
+            let end = temp(x, edit g, a.ty, w)
+            if par {
+                g.line("const {c} {i} = {v};")
+                gen_parallel(x, edit g, l, "{c} ", i, "{i} < {end} ? (uint64_t){end} - (uint64_t){i} : 0", "const {c} x{l} = e->base + ({c})i;", b)
+                close(x, edit g)
+                return
+            }
+            let id = loop_start(edit g, "for ({c} {i} = {v}; {i} < {end}; {i}++) \{\nconst {c} x{l} = {i};")
+            loop_end(x, edit g, id, b)
+            close(x, edit g)
+        }
+        TsEach(ix, l, _, xs, b, par) => {
+            open(edit g)
+            let lv = lvalue(x, edit g, xs)
+            let ty = x.fns[g.f].locals[l].ty.clone()
+            let c = c_type(x, edit g, ty)
+            let i = fresh(edit g)
+            let n = fresh(edit g)
+            let q = fresh(edit g)
+            g.line("const int64_t {n} = {lv}.len; {c} *const {q} = {lv}.ptr;")
+            let from = if par { "e->base" } else { q.clone() }
+            let k = if par { "i" } else { i.clone() }
+            var bind = if x.fns[g.f].locals[l].kind == Owned { "const {c} x{l} = {from}[{k}];" } else { "{c} *const x{l} = &{from}[{k}];" }
+            if ix >= 0 { bind = "const int64_t x{ix} = {k};\n{bind}" }
+            if par {
+                gen_parallel(x, edit g, if ix >= 0 { ix } else { l }, "{c} *", q, n, bind, b)
+                close(x, edit g)
+                return
+            }
+            let id = loop_start(edit g, "for (int64_t {i} = 0; {i} < {n}; {i}++) \{\n{bind}")
+            loop_end(x, edit g, id, b)
+            close(x, edit g)
+        }
+    }
+}
+vow gen_assign(x: Input, g: edit Gen, q: TExpr, op: Option<Op>, v: TExpr, span: Span) {
+    if is_some(op) && q.ty.is("String") {
+        let a = prepare(x, edit g, v)
+        let b = prepare(x, edit g, q)
+        let from = finish(edit g, a)
+        let to = finish(edit g, b)
+        g.line("str_put(&{to}, {from}.ptr, {from}.len);")
+        return
+    }
+    let new = val(x, edit g, v)
+    let lv = lvalue(x, edit g, q)
+    when op {
+        Some(o) => g.line("{lv} = {arith(x, o, q.ty, lv, new, span)};")
+        None => {
+            consume(edit g, new)
+            let d = apply(x, edit g, "drop", q.ty, lv, "")
+            g.line("{d} {lv} = {new};")
+        }
+    }
+}
+/// Turns a loop body into a C function that runs a block of iterations.
+/// Outer variables are reached through pointers in a struct called `e`.
+vow gen_parallel(x: Input, g: edit Gen, first: Int, base_ty: String, base: String, count: String, bind: String, body: TExpr) {
+    g.n += 1
+    let id = g.n
+    let out = replace(edit g.out, "")
+    let scopes = replace(edit g.scopes, [Scope { drops: [], loop_id: id }])
+    let outside = replace(edit g.outside, first)
+    let captured = replace(edit g.captured, [])
+    let by_value = replace(edit g.by_value, false)
+    val(x, edit g, body)
+    let text = replace(edit g.out, out)
+    g.scopes = scopes
+    g.outside = outside
+    g.by_value = by_value
+    let used = replace(edit g.captured, captured)
+    var fields = "{base_ty}base;"
+    var init = base.clone()
+    for l in used {
+        let t = c_type(x, edit g, x.fns[g.f].locals[l].ty)
+        fields += " {t} *x{l};"
+        init += ", ({t} *)&{local_ref(x, edit g, l)}"
+    }
+    g.threads += "struct E{id} \{ {fields} \};\n"
+    g.threads += "static void par{id}(void *p, uint64_t from, uint64_t to) \{\nstruct E{id} *e = p;\nfor (uint64_t i = from; i < to; i++) \{\n{bind}\n{text}next{id}:;\n\}\n\}\n"
+    g.line("struct E{id} e{id} = \{ {init} \};\nvow_par({count}, par{id}, &e{id});")
+}
+/// Turns a closure into a C function plus a struct of what it captures.
+vow gen_closure(x: Input, g: edit Gen, k: Closure, e: TExpr) -> String {
+    g.n += 1
+    let id = g.n
+    let own = k.mode == Own
+    let out = replace(edit g.out, "")
+    let scopes = replace(edit g.scopes, [Scope { drops: [], loop_id: 0 }])
+    let outside = replace(edit g.outside, k.first)
+    let captured = replace(edit g.captured, [])
+    let by_value = replace(edit g.by_value, own)
+    let old_ret = replace(edit g.ret, k.ret.clone())
+    let ret = c_type(x, edit g, k.ret)
+    var ps = ["void *p"]
+    for q in k.params {
+        let ty = x.fns[g.f].locals[q].ty.clone()
+        let t = c_type(x, edit g, ty)
+        when x.fns[g.f].locals[q].kind {
+            Owned => {
+                ps.push("{t} x{q}")
+                own_it(x, edit g, "x{q}", ty)
+            }
+            Ref => ps.push("const {t} *x{q}")
+            RefMut => ps.push("{t} *x{q}")
+        }
+    }
+    let v = val(x, edit g, *k.body)
+    if (*k.body).ty.is("Never") {
+        g.line("__builtin_unreachable();")
+    } else {
+        consume(edit g, v)
+        leave(x, edit g, 0)
+        g.line("return {v};")
+    }
+    let text = replace(edit g.out, out)
+    g.scopes = scopes
+    g.outside = outside
+    g.by_value = by_value
+    g.ret = old_ret
+    let used = replace(edit g.captured, captured)
+    let caps = if own { k.caps.clone() } else { used }
+    var fields = ""
+    var init: List<String> = []
+    var drops = ""
+    for l in caps {
+        let ty = x.fns[g.f].locals[l].ty.clone()
+        let t = c_type(x, edit g, ty)
+        if own {
+            fields += " {t} x{l};"
+            let v = val(x, edit g, mk(TLocal(l), ty.clone(), e.span))
+            consume(edit g, v)
+            init.push(v)
+            drops += "{apply(x, edit g, "drop", ty, "e->x{l}", "")}\n"
+        } else {
+            fields += " {t} *x{l};"
+            init.push("({t} *)&{local_ref(x, edit g, l)}")
+        }
+    }
+    let some = caps.len() > 0
+    let get = if some { "struct C{id} *e = p;\n" } else { "" }
+    if some { g.threads += "struct C{id} \{{fields} \};\n" }
+    g.threads += "static {ret} closure{id}({ps.join(", ")}) \{\n{get}{text}\}\n"
+    if own && some {
+        g.threads += "static void free{id}(void *p) \{\n{get}{drops}vow_free(p);\n\}\n"
+        g.line("struct C{id} *c{id} = vow_alloc(sizeof *c{id});\n*c{id} = (struct C{id})\{ {init.join(", ")} \};")
+        return temp(x, edit g, e.ty, "\{ closure{id}, c{id}, free{id} \}")
+    }
+    if some { g.line("struct C{id} c{id} = \{ {init.join(", ")} \};") }
+    temp(x, edit g, e.ty, "\{ closure{id}, {if some { "&c{id}" } else { "0" }}, 0 \}")
+}
+/// Calls function `id`, or if that is -1, the function value in `list[0]`.
+vow gen_call(x: Input, g: edit Gen, id: Int, list: List<TArg>, e: TExpr) -> String {
+    var places: List<Place> = []
+    for a in list { places.push(begin_arg(x, edit g, a.mode, a.expr)) }
+    var vals: List<String> = []
+    for q in places { vals.push(finish(edit g, q)) }
+    var s: List<String> = []
+    for i in 0..list.len() {
+        if list[i].mode == Own {
+            consume(edit g, vals[i])
+            s.push(vals[i].clone())
+        } else {
+            s.push("&{vals[i]}")
+        }
+    }
+    var f = ""
+    if id >= 0 {
+        f = x.fns[id].cname.clone()
+    } else {
+        let ret = c_type(x, edit g, e.ty)
+        var ps = ["void *"]
+        for i in 1..list.len() {
+            let t = c_type(x, edit g, list[i].expr.ty)
+            ps.push(when list[i].mode { Own => t, Borrow => "const {t} *", Mut => "{t} *" })
+        }
+        s[0] = "{vals[0]}.env"
+        f = "(({ret} (*)({ps.join(", ")})){vals[0]}.code)"
+    }
+    let c = "{f}({s.join(", ")})"
+    if e.ty.is("Unit") || e.ty.is("Never") {
+        g.line("{c};")
+        return "0"
+    }
+    temp(x, edit g, e.ty, c)
+}
+vow gen_spawn(x: Input, g: edit Gen, id: Int, list: List<TArg>, e: TExpr) -> String {
+    var vals: List<String> = []
+    for a in list { vals.push(val(x, edit g, a.expr)) }
+    let rt = c_type(x, edit g, e.ty.args[0])
+    g.n += 1
+    let k = g.n
+    var fields = "{rt} *out;"
+    var pass: List<String> = []
+    var drops = ""
+    for i, a in list {
+        fields += " {c_type(x, edit g, a.expr.ty)} a{i};"
+        pass.push("{if a.mode == Own { "" } else { "&" }}s.a{i}")
+        // The function only borrows this one, so the thread frees it.
+        if a.mode != Own { drops += "{apply(x, edit g, "drop", a.expr.ty, "s.a{i}", "")}\n" }
+    }
+    let call = "{x.fns[id].cname}({pass.join(", ")})"
+    let run = if e.ty.args[0].is("Unit") { "{call};\n*s.out = 0;" } else { "*s.out = {call};" }
+    g.threads += "struct S{k} \{ {fields} \};\n"
+    g.threads += "static void *spawn{k}(void *p) \{\nstruct S{k} s = *(struct S{k} *)p;\nvow_free(p);\n{run}\n{drops}return 0;\n\}\n"
+    for v in vals { consume(edit g, v) }
+    let t = temp(x, edit g, e.ty, "\{ vow_alloc(sizeof({rt})) \}")
+    var init = ["{t}.ptr"]
+    for v in vals { init.push(v.clone()) }
+    g.line("struct S{k} *s{k} = vow_alloc(sizeof *s{k});\n*s{k} = (struct S{k})\{ {init.join(", ")} \};")
+    g.line("vow_start(&{t}.thread, spawn{k}, s{k});")
+    t
+}
+vow loop_start(g: edit Gen, head: String) -> Int {
+    g.n += 1
+    g.line(head)
+    g.scopes.push(Scope { drops: [], loop_id: g.n })
+    g.n
+}
+vow loop_end(x: Input, g: edit Gen, id: Int, body: TExpr) {
+    val(x, edit g, body)
+    g.scopes.pop()
+    g.line("next{id}:;\n\}\ndone{id}:;")
+}
+
+// ---- values ----
+
+vow symbol(op: Op) -> String {
+    when op {
+        Add => "+", Sub => "-", Mul => "*", Div => "/"
+        BitAnd => "&", BitOr => "|", BitXor => "^"
+        Eq => "==", Ne => "!=", Lt => "<", Le => "<=", Gt => ">", Ge => ">="
+        _ => ""
+    }
+}
+/// Runtime function for an integer operator, if it needs one.
+vow int_fn(op: Op) -> String {
+    when op {
+        Add => "add", Sub => "sub", Mul => "mul", Div => "div", Rem => "rem", Shl => "shl", Shr => "shr"
+        WAdd => "wadd", WSub => "wsub", WMul => "wmul"
+        _ => ""
+    }
+}
+vow arith(x: Input, op: Op, t: Ty, a: String, b: String, span: Span) -> String {
+    let f = int_fn(op)
+    if t.is_int() && f != "" {
+        let loc = if f[0] == 'w' { "" } else { ", {at(x, span)}" }
+        return "{f}_{t.name}({a}, {b}{loc})"
+    }
+    "({a} {symbol(op)} {b})"
+}
+vow c_int(n: Num, t: Ty) -> String {
+    if !t.is_int() || !is_signed(t.name) { return "UINT64_C({n.mag})" }
+    if n.mag == 0x8000_0000_0000_0000 { "INT64_MIN" } else { "INT64_C({show_num(n)})" }
+}
+
+/// Emits code computing `e` and returns a C expression for it. Values that
+/// need freeing are returned as a temporary owned by the current scope; the
+/// caller must `consume` it when passing ownership on.
+vow val(x: Input, g: edit Gen, e: TExpr) -> String {
+    when e.kind {
+        TInt(n) => c_int(n, e.ty)
+        TFloat(t) => "({t})"
+        TBool(b) => "{b}"
+        TStr(t) => temp(x, edit g, e.ty, "LIT({c_str(t)}, {t.len()})")
+        TInterp(parts) => {
+            let o = temp(x, edit g, e.ty, "\{0\}")
+            for q in parts {
+                when q {
+                    TPartLit(t) => g.line("str_put(&{o}, {c_str(t)}, {t.len()});")
+                    TPartExpr(v) => {
+                        let lv = lvalue(x, edit g, v)
+                        if v.ty.is("String") {
+                            g.line("str_put(&{o}, {lv}.ptr, {lv}.len);")
+                        } else {
+                            let h = helper(x, edit g, "show", v.ty)
+                            g.line("{h}(&{o}, &{lv});")
+                        }
+                    }
+                }
+            }
+            o
+        }
+        TNeg(v) => {
+            let a = val(x, edit g, *v)
+            let r = if e.ty.is("Float") { "(-{a})" } else { arith(x, Sub, e.ty, "0", a, e.span) }
+            temp(x, edit g, e.ty, r)
+        }
+        TNot(v) => "(!{val(x, edit g, *v)})"
+        TBitNot(v) => {
+            let c = c_type(x, edit g, e.ty)
+            "(({c})~{val(x, edit g, *v)})"
+        }
+        TBin(op, a, b) => gen_bin(x, edit g, op, *a, *b, e)
+        TClosure(k) => gen_closure(x, edit g, k, e)
+        TCall(id, list) => gen_call(x, edit g, id, list, e)
+        TApply(list) => gen_call(x, edit g, -1, list, e)
+        TSpawn(id, list) => gen_spawn(x, edit g, id, list, e)
+        TMake(i, fs) => {
+            var vals: List<String> = []
+            var inner: List<String> = []
+            for f in fs {
+                let v = val(x, edit g, f.value)
+                inner.push(".f{f.field} = {v}")
+                vals.push(v)
+            }
+            let a = adt(x.p, edit g.c, e.ty)
+            let r = if !g.c.adts[a].is_enum {
+                "\{ {inner.join(", ")} \}"
+            } else if inner.len() == 0 {
+                "\{ .tag = {i} \}"
+            } else {
+                "\{ .tag = {i}, .v{i} = \{ {inner.join(", ")} \} \}"
+            }
+            for v in vals { consume(edit g, v) }
+            temp(x, edit g, e.ty, r)
+        }
+        TList(xs) => {
+            var vals: List<String> = []
+            for v in xs { vals.push(val(x, edit g, v)) }
+            let t = temp(x, edit g, e.ty, "\{0\}")
+            let n = vals.len()
+            if n > 0 { g.line("{t}.ptr = vow_alloc({n} * sizeof(*{t}.ptr)); {t}.len = {t}.cap = {n};") }
+            for i in 0..n {
+                consume(edit g, vals[i])
+                g.line("{t}.ptr[{i}] = {vals[i]};")
+            }
+            t
+        }
+        TIf(cond, a, b) => {
+            let r = result_var(x, edit g, e.ty)
+            let v = val(x, edit g, *cond)
+            g.line("if ({v})")
+            branch(x, edit g, *a, r)
+            when b {
+                Some(f) => {
+                    g.line("else")
+                    branch(x, edit g, *f, r)
+                }
+                None => {}
+            }
+            own_it(x, edit g, r, e.ty)
+            r
+        }
+        TMatch(m, v, arms) => gen_match(x, edit g, m, *v, arms, e.ty)
+        TBlock(ss, tail) => {
+            let r = result_var(x, edit g, e.ty)
+            open(edit g)
+            for s in ss { gen_stmt(x, edit g, s) }
+            when tail {
+                Some(t) => {
+                    let v = val(x, edit g, *t)
+                    if !(*t).ty.is("Never") && !e.ty.is("Unit") && !e.ty.is("Never") {
+                        consume(edit g, v)
+                        g.line("{r} = {v};")
+                    }
+                }
+                None => {}
+            }
+            close(x, edit g)
+            own_it(x, edit g, r, e.ty)
+            r
+        }
+        TCast(v, wrap) => gen_cast(x, edit g, *v, wrap, e)
+        TTry(v) => gen_try(x, edit g, *v, e.ty)
+        TReturn(v) => {
+            var r = "0"
+            when v {
+                Some(v) => {
+                    r = val(x, edit g, *v)
+                    consume(edit g, r)
+                }
+                None => {}
+            }
+            leave(x, edit g, 0)
+            g.line("return {r};")
+            "0"
+        }
+        TBreak => jump(x, edit g, "done")
+        TContinue => jump(x, edit g, "next")
+        TLocal(l) => {
+            let lv = lvalue(x, edit g, e)
+            if !copies(x, edit g, e.ty) {
+                let t = temp(x, edit g, e.ty, lv)
+                g.line("ZERO({lv});")
+                return t
+            }
+            if x.fns[g.f].locals[l].kind == Owned && !x.fns[g.f].locals[l].mutable { return lv }
+            temp(x, edit g, e.ty, lv)
+        }
+        _ => {
+            let lv = lvalue(x, edit g, e)
+            temp(x, edit g, e.ty, lv)
+        }
+    }
+}
+vow jump(x: Input, g: edit Gen, label: String) -> String {
+    var d = g.scopes.len() - 1
+    while g.scopes[d].loop_id == 0 { d -= 1 }
+    let id = g.scopes[d].loop_id
+    leave(x, edit g, d)
+    g.line("goto {label}{id};")
+    "0"
+}
+vow gen_bin(x: Input, g: edit Gen, op: Op, a: TExpr, b: TExpr, e: TExpr) -> String {
+    if op == And || op == Or {
+        let v = val(x, edit g, a)
+        let t = temp(x, edit g, e.ty, v)
+        g.line("if ({if op == And { "" } else { "!" }}{t})")
+        open(edit g)
+        let w = val(x, edit g, b)
+        g.line("{t} = {w};")
+        close(x, edit g)
+        return t
+    }
+    let m = if copies(x, edit g, a.ty) { Own } else { Borrow }
+    let pa = begin_arg(x, edit g, m, a)
+    let pb = begin_arg(x, edit g, m, b)
+    var l = finish(edit g, pa)
+    var r = finish(edit g, pb)
+    let c = if a.ty.is("String") && op == Add {
+        "str_add(&{l}, &{r})"
+    } else if a.ty.is("String") && is_order(op) {
+        "(str_cmp(&{l}, &{r}) {symbol(op)} 0)"
+    } else if a.ty.is_int() || a.ty.is("Float") || a.ty.is("Bool") {
+        arith(x, op, a.ty, l, r, e.span)
+    } else {
+        if m == Own {
+            l = temp(x, edit g, a.ty, l)
+            r = temp(x, edit g, a.ty, r)
+        }
+        let h = helper(x, edit g, "eq", a.ty)
+        "({if op == Ne { "!" } else { "" }}{h}(&{l}, &{r}))"
+    }
+    temp(x, edit g, e.ty, c)
+}
+vow gen_cast(x: Input, g: edit Gen, v: TExpr, wrap: Bool, e: TExpr) -> String {
+    let a = val(x, edit g, v)
+    let c = c_type(x, edit g, e.ty)
+    let loc = at(x, e.span)
+    let r = if v.ty.is_int() && e.ty.is_int() && !wrap {
+        "CAST({c}, ({c_type(x, edit g, v.ty)}){a}, {loc})"
+    } else if v.ty.is("Float") && e.ty.is_int() {
+        let bits = int_bits(e.ty.name) as U64
+        let half = (1 as U64) << (bits - 1)
+        let lo = if is_signed(e.ty.name) { "-{half}" } else { "0" }
+        let hi = if is_signed(e.ty.name) { "{half}" } else if bits == 64 { "18446744073709551616" } else { "{half * 2}" }
+        "FCAST({c}, {a}, {lo}.0, {hi}.0, {loc})"
+    } else {
+        "({c}){a}"
+    }
+    temp(x, edit g, e.ty, r)
+}
+vow gen_try(x: Input, g: edit Gen, e: TExpr, ty: Ty) -> String {
+    var v = val(x, edit g, e)
+    if copies(x, edit g, e.ty) { v = temp(x, edit g, e.ty, v) }
+    let opt = e.ty.is("Option")
+    let ret = g.ret.clone()
+    let rc = c_type(x, edit g, ret)
+    let good = if opt { 1 } else { 0 }
+    g.line("if ({v}.tag != {good}) \{")
+    // The failure moves into the return value; free the rest.
+    let init = if opt { "\{ .tag = 0 \}" } else { "\{ .tag = 1, .v1 = \{ {v}.v1.f0 \} \}" }
+    g.line("{rc} r_ = {init};\nZERO({v});")
+    leave(x, edit g, 0)
+    g.line("return r_;\n\}")
+    let t = temp(x, edit g, ty, "{v}.v{good}.f0")
+    consume(edit g, v)
+    t
+}
+
+/// A variable for the result of a branching expression.
+vow result_var(x: Input, g: edit Gen, t: Ty) -> String {
+    if t.is("Unit") || t.is("Never") { return "0" }
+    let r = fresh(edit g)
+    let c = c_type(x, edit g, t)
+    g.line("{c} {r};")
+    r
+}
+vow branch(x: Input, g: edit Gen, e: TExpr, r: String) {
+    open(edit g)
+    let v = val(x, edit g, e)
+    if r != "0" && !e.ty.is("Never") && !e.ty.is("Unit") {
+        consume(edit g, v)
+        g.line("{r} = {v};")
+    }
+    close(x, edit g)
+}
+
+record Binding { local: Int, place: String }
+
+vow gen_match(x: Input, g: edit Gen, m: Mode, v: TExpr, arms: List<TArm>, ty: Ty) -> String {
+    let r = result_var(x, edit g, ty)
+    open(edit g)
+    var subject = ""
+    if m == Own {
+        subject = val(x, edit g, v)
+        if copies(x, edit g, v.ty) { subject = temp(x, edit g, v.ty, subject) }
+    } else {
+        let lv = lvalue(x, edit g, v)
+        let c = c_type(x, edit g, v.ty)
+        let t = fresh(edit g)
+        g.line("{c} *const {t} = ({c} *)&{lv};")
+        subject = "(*{t})"
+    }
+    for i in 0..arms.len() {
+        var conds: List<String> = []
+        var binds: List<Binding> = []
+        gen_pat(x, edit g, arms[i].pat, subject, edit conds, edit binds)
+        let cond = if conds.len() == 0 { "1" } else { conds.join(" && ") }
+        g.line("{if i > 0 { "else " } else { "" }}{if i + 1 == arms.len() { "" } else { "if ({cond})" }}")
+        open(edit g)
+        for b in binds {
+            let t = x.fns[g.f].locals[b.local].ty.clone()
+            let c = c_type(x, edit g, t)
+            if x.fns[g.f].locals[b.local].kind == Owned {
+                g.line("{c} x{b.local} = {b.place};")
+                if !copies(x, edit g, t) { g.line("ZERO({b.place});") }
+                own_it(x, edit g, "x{b.local}", t)
+            } else {
+                g.line("{c} *const x{b.local} = &{b.place};")
+            }
+        }
+        branch(x, edit g, arms[i].body, r)
+        close(x, edit g)
+    }
+    close(x, edit g)
+    own_it(x, edit g, r, ty)
+    r
+}
+vow gen_pat(x: Input, g: edit Gen, q: TPat, lv: String, conds: edit List<String>, binds: edit List<Binding>) {
+    when q {
+        TpWild => {}
+        TpBind(l) => binds.push(Binding { local: l, place: lv.clone() })
+        TpInt(n) => {
+            if n.neg && n.mag == 0x8000_0000_0000_0000 {
+                conds.push("{lv} == INT64_MIN")
+            } else if !n.neg && n.mag > 0x7fff_ffff_ffff_ffff {
+                conds.push("{lv} == UINT64_C({n.mag})")
+            } else {
+                conds.push("{lv} == {show_num(n)}")
+            }
+        }
+        TpBool(b) => conds.push("{lv} == {b}")
+        TpStr(t) => conds.push("({lv}.len == {t.len()} && !memcmp({lv}.ptr, {c_str(t)}, {t.len()}))")
+        TpVariant(i, sub, ty) => {
+            let a = adt(x.p, edit g.c, ty)
+            if g.c.adts[a].variants.len() > 1 { conds.push("{lv}.tag == {i}") }
+            for j in 0..sub.len() { gen_pat(x, edit g, sub[j], "{lv}.v{i}.f{j}", edit conds, edit binds) }
+        }
+    }
+}

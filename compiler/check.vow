@@ -1,0 +1,1542 @@
+// Name resolution, types, effects and generics. Generic functions are
+// instantiated per set of concrete types, and each instance is checked.
+
+import "types.vow"
+
+record Instance { decl: Int, targs: List<Ty>, span: Span }
+
+/// The two halves of a comparison or arithmetic operation.
+choice Pair { Two(TExpr, TExpr) }
+
+record Checker {
+    /// Index into `adts`, or -1 while the layout is being computed.
+    info: Map<Ty, Int>
+    adts: List<Adt>
+    nest: Int
+    /// Types behind a pointer, checked once the current layout is finished.
+    pending: List<Ty>
+    insts: List<Instance>
+    inst_ix: Map<Instance2, Int>
+    // The function being checked.
+    locals: List<Local>
+    scopes: List<Map<String, Int>>
+    subst: Map<String, Ty>
+    ret: Ty
+    effects: List<String>
+    fname: String
+    /// Per enclosing loop: whether it contains `break`.
+    loops: List<Bool>
+    /// `loops.len()` inside the innermost parallel loop, or 0 outside one.
+    parallel_: Int
+    contract: Bool
+    /// Constants being expanded, so that none can refer to itself.
+    busy: List<String>
+    /// Checking generic functions as written, not for concrete types.
+    general: Bool
+    bounds: List<Bound>
+    frames: List<Frame>
+    /// Function parameters taken as `edit`. What they do may change variables
+    /// of the caller, so they can only be called, or passed on as `edit`.
+    loans: List<Int>
+    /// How the expression checked next will be passed, if it is a function.
+    lending: Mode
+    /// False inside a closure whose result type is not known yet.
+    ret_known: Bool
+}
+/// A closure being checked.
+record Frame {
+    first: Int
+    owned: Bool
+    /// Effects its type permits, if that type is known.
+    allowed: Option<List<String>>
+    used: List<String>
+    caps: List<Int>
+}
+/// What is already known about a closure: its signature, then the types of its
+/// parameters and result.
+record Hint { sig: String, tys: List<Option<Ty>> }
+/// Key identifying an instance.
+record Instance2 { decl: Int, targs: List<Ty> }
+
+vow new_checker() -> Checker {
+    Checker {
+        info: new_map(), adts: [], nest: 0, pending: [], insts: [], inst_ix: new_map(),
+        locals: [], scopes: [], subst: new_map(), ret: prim("Unit"), effects: [], fname: "", loops: [], parallel_: 0, contract: false, busy: [],
+        general: false, bounds: [], frames: [], loans: [], lending: Own, ret_known: true
+    }
+}
+
+// ---- types ----
+
+vow resolve(p: Program, c: edit Checker, t: TypeExpr, map: Map<String, Ty>) -> Result<Ty, Diag> {
+    when map.index_of(t.name) {
+        Some(i) => return Ok(map.values[i].clone())
+        None => {}
+    }
+    when builtin_type(t.name) {
+        Some(n) => {
+            arity(t, 0)?
+            return Ok(prim(n))
+        }
+        None => {}
+    }
+    if is_pointer(t.name) {
+        arity(t, 1)?
+        // A pointer has a known size whatever it points to.
+        let a = if c.nest > 0 { resolve_name(p, edit c, t.args[0], map)? } else { resolve(p, edit c, t.args[0], map)? }
+        return Ok(Ty { name: t.name.clone(), args: [a] })
+    }
+    if is_fn(t.name) {
+        var args: List<Ty> = []
+        for a in t.args { args.push(if c.nest > 0 { resolve_name(p, edit c, a, map)? } else { resolve(p, edit c, a, map)? }) }
+        return Ok(Ty { name: t.name.clone(), args: args })
+    }
+    if !p.adt_ix.contains(t.name) && p.pact_ix.contains(t.name) {
+        return err_help(t.span, "`{t.name}` is a pact, not a type", "use a type parameter, for example: <T: {t.name}>")
+    }
+    let d = when p.adt_ix.get(t.name) { Some(d) => d, None => return unknown(t.span, "type", t.name, p.adt_ix.keys) }
+    arity(t, p.adts[d].generics.len())?
+    var args: List<Ty> = []
+    for a in t.args { args.push(resolve(p, edit c, a, map)?) }
+    let ty = Ty { name: t.name.clone(), args: args }
+    adt_at(p, edit c, ty, t.span)?
+    Ok(ty)
+}
+vow arity(t: TypeExpr, n: Int) -> Result<Unit, Diag> {
+    if t.args.len() == n { return Ok(unit()) }
+    err(t.span, "`{t.name}` takes {n} type argument(s), found {t.args.len()}")
+}
+/// Like `resolve`, but leaves the layout of user types for later.
+vow resolve_name(p: Program, c: edit Checker, t: TypeExpr, map: Map<String, Ty>) -> Result<Ty, Diag> {
+    when p.adt_ix.get(t.name) {
+        Some(d) => {
+            if !map.contains(t.name) && p.adts[d].generics.len() == t.args.len() {
+                var args: List<Ty> = []
+                for a in t.args { args.push(resolve_name(p, edit c, a, map)?) }
+                let ty = Ty { name: t.name.clone(), args: args }
+                c.pending.push(ty.clone())
+                return Ok(ty)
+            }
+        }
+        None => {}
+    }
+    resolve(p, edit c, t, map)
+}
+
+/// Index of a type's layout in `c.adts`.
+vow adt_at(p: Program, c: edit Checker, ty: Ty, span: Span) -> Result<Int, Diag> {
+    when c.info.get(ty) {
+        Some(i) => {
+            if i >= 0 { return Ok(i) }
+            if i == -1 { return err_help(span, "`{show(ty)}` contains itself, so it would have infinite size", "wrap the recursive part in `Box<...>`") }
+        }
+        None => {}
+    }
+    if depth(ty) > 32 { return err(span, "this generic type expands forever") }
+    c.info.insert(ty.clone(), -1)
+    c.nest += 1
+    let r = layout(p, edit c, ty)
+    c.nest -= 1
+    // -2: it has an error, which looking again reports again.
+    when r { Ok(_) => {}, Err(_) => c.info.insert(ty.clone(), -2) }
+    let a = r?
+    let ix = c.adts.len()
+    c.adts.push(a)
+    c.info.insert(ty.clone(), ix)
+    while c.nest == 0 {
+        when c.pending.pop() {
+            Some(t) => { adt_at(p, edit c, t, span)? }
+            None => break
+        }
+    }
+    Ok(ix)
+}
+vow type_map(names: List<String>, types: List<Ty>) -> Map<String, Ty> {
+    var map: Map<String, Ty> = new_map()
+    for i in 0..names.len() { map.insert(names[i].clone(), types[i].clone()) }
+    map
+}
+vow layout(p: Program, c: edit Checker, ty: Ty) -> Result<Adt, Diag> {
+    when p.adts[p.adt_ix.get(ty.name).unwrap_or(0)] {
+        d => {
+            let map = type_map(d.generics, ty.args)
+            var variants: List<AdtVariant> = []
+            var copy = true
+            for v in d.variants {
+                var fields: List<AdtField> = []
+                for f in v.fields {
+                    let t = resolve(p, edit c, f.ty, map)?
+                    copy = is_copy(p, edit c, t) && copy
+                    fields.push(AdtField { name: f.name.clone(), ty: t })
+                }
+                variants.push(AdtVariant { name: v.name.clone(), fields: fields })
+            }
+            Ok(Adt { is_enum: d.is_enum, variants: variants, copy: copy })
+        }
+    }
+}
+vow is_adt(p: Program, t: Ty) -> Bool { p.adt_ix.contains(t.name) }
+
+/// Layout of an ADT that has already been validated.
+vow adt(p: Program, c: edit Checker, ty: Ty) -> Int {
+    when adt_at(p, edit c, ty, Span { file: 0, start: 0, end: 0 }) {
+        Ok(i) => i
+        Err(e) => panic("type was validated: {e.msg}")
+    }
+}
+vow is_copy(p: Program, c: edit Checker, t: Ty) -> Bool {
+    if t.name == "String" || is_pointer(t.name) || is_fn(t.name) || is_param(t) { return false }
+    if !is_adt(p, t) { return true }
+    let i = adt(p, edit c, t)
+    c.adts[i].copy
+}
+
+/// Matches a declared type against a concrete one, binding type parameters.
+vow unify(t: TypeExpr, ty: Ty, gens: List<String>, map: edit Map<String, Ty>) -> Bool {
+    if gens.contains(t.name) {
+        when map.index_of(t.name) {
+            Some(i) => return map.values[i] == ty
+            None => {
+                map.insert(t.name.clone(), ty.clone())
+                return true
+            }
+        }
+    }
+    if t.name != ty.name && !(t.name == "I64" && ty.name == "Int") { return false }
+    if t.args.len() != ty.args.len() { return false }
+    for i in 0..t.args.len() {
+        if !unify(t.args[i], ty.args[i], gens, edit map) { return false }
+    }
+    true
+}
+
+/// Whether `t` keeps `pact_`.
+vow keeps_pact(p: Program, c: Checker, t: Ty, pact_: String) -> Bool {
+    if is_param(t) { return c.bounds.any(|b| b.pact_ == pact_ && "'{b.param}" == t.name) }
+    for k in p.keeps_ {
+        if k.pact_ == pact_ && k.ty.name == t.name {
+            return k.bounds.all(|b| keeps_pact(p, c, t.args[k.generics.position(|g| g == b.param).unwrap_or(0)], b.pact_))
+        }
+    }
+    false
+}
+vow keep_help(t: Ty, pact_: String) -> String {
+    if is_param(t) { "ask for it in the signature: `<{show(t)}: {pact_}>`" } else { "add `{t.name} keeps {pact_} \{ ... \}`" }
+}
+
+// ---- functions ----
+
+vow instance(p: Program, c: edit Checker, d: Int, targs: take List<Ty>, span: Span) -> Result<Int, Diag> {
+    if c.general { return Ok(0) }
+    let key = Instance2 { decl: d, targs: targs.clone() }
+    when c.inst_ix.get(key) {
+        Some(i) => return Ok(i)
+        None => {}
+    }
+    var deep = c.insts.len() > 50_000
+    for t in targs { if depth(t) > 24 { deep = true } }
+    if deep { return err(span, "`{p.fns[d].name}` needs endlessly many generic versions of itself") }
+    let i = c.insts.len()
+    c.inst_ix.insert(key, i)
+    c.insts.push(Instance { decl: d, targs: targs, span: span })
+    Ok(i)
+}
+/// Queues every non-generic function from user files, returning `main`.
+vow roots(p: Program, c: edit Checker) -> Result<Option<Int>, Diag> {
+    var main: Option<Int> = None
+    for d in 0..p.fns.len() {
+        when p.fns[d] {
+            f => {
+                if f.span.file == 0 || f.generics.len() > 0 || f.kind != Normal { continue }
+                let i = instance(p, edit c, d, [], f.span)?
+                if f.name == "main" {
+                    if f.params.len() > 0 {
+                        return err_help(f.span, "`main` takes no parameters", "use `args()` to read the command line")
+                    }
+                    main = Some(i)
+                }
+            }
+        }
+    }
+    Ok(main)
+}
+
+vow push_scope(c: edit Checker) { c.scopes.push(new_map()) }
+vow pop_scope(c: edit Checker) { c.scopes.pop() }
+vow add_local(c: edit Checker, name: String, ty: take Ty, mutable: Bool, kind: LocalKind) -> Int {
+    let i = c.locals.len()
+    c.locals.push(Local { name: name.clone(), ty: ty, mutable: mutable, kind: kind })
+    let last = c.scopes.len() - 1
+    c.scopes[last].insert(name.clone(), i)
+    i
+}
+vow lookup(c: Checker, n: String) -> Option<Int> {
+    var i = c.scopes.len()
+    while i > 0 {
+        i -= 1
+        when c.scopes[i].get(n) {
+            Some(l) => return Some(l)
+            None => {}
+        }
+    }
+    None
+}
+
+vow check_fn(p: Program, c: edit Checker, i: Int) -> Result<TFn, Diag> {
+    let di = c.insts[i].decl
+    let targs = c.insts[i].targs.clone()
+    check_decl(p, edit c, i, di, p.fns[di], targs)
+}
+vow check_decl(p: Program, c: edit Checker, i: Int, di: Int, d: FnDecl, targs: take List<Ty>) -> Result<TFn, Diag> {
+    var map = type_map(d.generics, targs)
+    c.bounds = d.bounds.clone()
+    c.frames = []
+    c.loans = []
+    c.lending = Own
+    c.ret_known = true
+    c.locals = []
+    c.scopes = [new_map()]
+    c.loops = []
+    c.parallel_ = 0
+    c.busy = []
+    c.fname = d.name.clone()
+    when d.self_ty {
+        Some(t) => {
+            let t = resolve(p, edit c, t, map)?
+            map.insert("Self", t)
+        }
+        None => {}
+    }
+    c.subst = map.clone()
+    let ret = when d.ret { Some(t) => resolve(p, edit c, t, map)?, None => prim("Unit") }
+    c.ret = ret.clone()
+    var params: List<Int> = []
+    for q in d.params {
+        if c.scopes[0].contains(q.name) { return err(q.span, "parameter `{q.name}` appears twice") }
+        let ty = resolve(p, edit c, q.ty, map)?
+        if d.kind == Extern && !scalar(ty) { return err(q.span, "extern functions can only take numbers and booleans for now") }
+        let kind = when q.mode {
+            Mut => RefMut
+            Borrow => if is_copy(p, edit c, ty) { Owned } else { Ref }
+            Own => Owned
+        }
+        let l = add_local(edit c, q.name, ty, false, kind)
+        if q.mode == Mut && is_fn(q.ty.name) { c.loans.push(l) }
+        params.push(l)
+    }
+    if d.kind == Extern && !scalar(ret) && !ret.is("Unit") {
+        return err(d.span, "extern functions can only return numbers and booleans for now")
+    }
+    c.effects = []
+    c.contract = true
+    let bool = prim("Bool")
+    var requires_: List<TExpr> = []
+    for e in d.requires_ { requires_.push(check_as(p, edit c, e, bool)?) }
+    push_scope(edit c)
+    let kind = if is_copy(p, edit c, ret) { Owned } else { Ref }
+    let result_ = add_local(edit c, "result", ret.clone(), false, kind)
+    var ensures_: List<TExpr> = []
+    for e in d.ensures_ { ensures_.push(check_as(p, edit c, e, bool)?) }
+    pop_scope(edit c)
+    c.contract = false
+    c.effects = d.effects.clone()
+    var body: Option<TExpr> = None
+    when d.body {
+        Some(b) => {
+            let e = check_block(p, edit c, b, Some(ret.clone()))?
+            if e.ty != ret && !e.ty.is("Never") {
+                if e.ty.is("Unit") {
+                    let end = Span { file: b.span.file, start: b.span.end - 1, end: b.span.end }
+                    return err(end, "`{d.name}` must return `{show(ret)}`, but can reach the end without a value")
+                }
+                return mismatch(e.span, ret, e.ty)
+            }
+            body = Some(e)
+        }
+        None => {}
+    }
+    let cname = if d.kind == Extern { d.name.clone() } else { "v{i}_{d.name}" }
+    Ok(TFn {
+        decl: di, cname: cname, targs: targs, params: params, locals: replace(edit c.locals, []), ret: ret,
+        body: body, requires_: requires_, ensures_: ensures_, result_: result_
+    })
+}
+vow scalar(t: Ty) -> Bool { t.is_int() || t.is("Float") || t.is("Bool") }
+
+// ---- expressions ----
+
+vow mismatch<X>(span: Span, want: Ty, got: Ty) -> Result<X, Diag> {
+    let number = (want.is_int() || want.is("Float")) && (got.is_int() || got.is("Float"))
+    let help = if number {
+        "convert it with `as {show(want)}`"
+    } else if want.is("String") {
+        "turn a value into text with \"\{value\}\""
+    } else if want.is("Option") {
+        "wrap the value in `Some(...)`"
+    } else if got.is("Option") || got.is("Result") {
+        "unwrap it with `when` or `?`"
+    } else if want.is("Box") {
+        "wrap the value in `box(...)`"
+    } else {
+        ""
+    }
+    err_help(span, "expected `{show(want)}`, found `{show(got)}`", help)
+}
+vow check_as(p: Program, c: edit Checker, e: Expr, ty: Ty) -> Result<TExpr, Diag> {
+    Ok(typed(check_or_never(p, edit c, e, ty)?, ty))
+}
+/// Code generation needs a value of the right type even from `Never`.
+vow typed(t: take TExpr, ty: Ty) -> TExpr {
+    if !t.ty.is("Never") || ty.is("Never") { return t }
+    let span = t.span
+    mk(TBlock([], Some(box(t))), ty.clone(), span)
+}
+/// Like `check_as`, for an argument passed as `mode`.
+vow check_passed(p: Program, c: edit Checker, e: Expr, ty: Ty, mode: Mode) -> Result<TExpr, Diag> {
+    if !is_fn(ty.name) { return check_as(p, edit c, e, ty) }
+    c.lending = mode
+    var t = check(p, edit c, e, Some(ty.clone()))?
+    settle(edit c, edit t, ty.name, mode != Own)?
+    if t.ty != ty && !t.ty.is("Never") { return mismatch(e.span, ty, t.ty) }
+    Ok(typed(t, ty))
+}
+/// Lets a function stand in for one that may do more. A function that is
+/// only lent runs during the call, so the caller answers for its effects.
+vow settle(c: edit Checker, t: edit TExpr, sig: String, lent: Bool) -> Result<Unit, Diag> {
+    if !is_fn(t.ty.name) || t.ty.name == sig || modes(t.ty.name) != modes(sig) { return Ok(unit()) }
+    let allowed = effects(sig)
+    let extra = effects(t.ty.name).filter(|e| !allowed.contains(e))
+    if !lent && extra.len() > 0 { return Ok(unit()) }
+    for e in extra { need_effect(edit c, e, "this function value", t.span)? }
+    t.ty.name = sig.clone()
+    Ok(unit())
+}
+/// Like `check_as`, but keeps the type `Never` visible to the caller.
+vow check_or_never(p: Program, c: edit Checker, e: Expr, ty: Ty) -> Result<TExpr, Diag> {
+    var t = check(p, edit c, e, Some(ty.clone()))?
+    if is_fn(ty.name) { settle(edit c, edit t, ty.name, false)? }
+    if t.ty != ty && !t.ty.is("Never") { return mismatch(e.span, ty, t.ty) }
+    Ok(t)
+}
+/// An expression whose value is discarded.
+vow effect_expr(p: Program, c: edit Checker, e: Expr) -> Result<TExpr, Diag> {
+    let branching = when e.kind {
+        EIf(_, _, _) => true
+        EMatch(_, _, _) => true
+        EBlock(_) => true
+        _ => false
+    }
+    let t = check(p, edit c, e, if branching { Some(prim("Unit")) } else { None })?
+    if t.ty.is("Result") {
+        return err_help(e.span, "this `Result` is ignored, so a failure would go unnoticed", "handle it with `when`, or pass the error on with `?`")
+    }
+    Ok(t)
+}
+vow wants(want: Option<Ty>, name: String) -> Bool { when want { Some(t) => t.name == name, None => false } }
+
+/// The value of a block or match arm.
+vow check_tail(p: Program, c: edit Checker, e: Expr, want: Option<Ty>) -> Result<TExpr, Diag> {
+    if !wants(want, "Unit") {
+        return when want {
+            Some(w) => check_or_never(p, edit c, e, w)
+            None => check(p, edit c, e, None)
+        }
+    }
+    let t = effect_expr(p, edit c, e)?
+    if t.ty.is("Unit") || t.ty.is("Never") { return Ok(t) }
+    let span = t.span
+    Ok(mk(TBlock([TsExpr(t)], None), prim("Unit"), span))
+}
+vow check_block(p: Program, c: edit Checker, b: Block, want: Option<Ty>) -> Result<TExpr, Diag> {
+    push_scope(edit c)
+    let r = block_inner(p, edit c, b, want)
+    pop_scope(edit c)
+    r
+}
+vow block_inner(p: Program, c: edit Checker, b: Block, want: Option<Ty>) -> Result<TExpr, Diag> {
+    var out: List<TStmt> = []
+    var never = false
+    for i in 0..b.stmts.len() {
+        if never { return err(b.stmts[i].span, "this code can never run") }
+        if b.tail && i + 1 == b.stmts.len() {
+            when b.stmts[i].kind {
+                StExpr(e) => {
+                    let t = check_tail(p, edit c, e, want)?
+                    let ty = t.ty.clone()
+                    return Ok(mk(TBlock(out, Some(box(t))), ty, b.span))
+                }
+                _ => {}
+            }
+        }
+        out.push(check_stmt(p, edit c, b.stmts[i], edit never)?)
+    }
+    Ok(mk(TBlock(out, None), prim(if never { "Never" } else { "Unit" }), b.span))
+}
+
+vow loop_body(p: Program, c: edit Checker, b: Block, par: Bool, broke: edit Bool) -> Result<TExpr, Diag> {
+    c.loops.push(false)
+    let old = c.parallel_
+    if par { c.parallel_ = c.loops.len() }
+    let r = check_block(p, edit c, b, Some(prim("Unit")))
+    c.parallel_ = old
+    broke = c.loops.pop().unwrap_or(false)
+    r
+}
+
+/// Sets `never` if control cannot get past the statement.
+vow check_stmt(p: Program, c: edit Checker, s: Stmt, never: edit Bool) -> Result<TStmt, Diag> {
+    var broke = false
+    when s.kind {
+        StLet(name, mutable, ty, init) => {
+            let e = when ty {
+                Some(t) => {
+                    let map = c.subst.clone()
+                    let t = resolve(p, edit c, t, map)?
+                    check_as(p, edit c, init, t)?
+                }
+                None => check(p, edit c, init, None)?
+            }
+            if e.ty.is("Never") { return err(init.span, "this never produces a value") }
+            let l = add_local(edit c, name, e.ty.clone(), mutable, Owned)
+            Ok(TsLet(l, e))
+        }
+        StAssign(place, op, v) => {
+            if c.contract { return err(place.span, "a contract cannot change anything") }
+            let q = check(p, edit c, place, None)?
+            if !is_place(q) { return err(q.span, "this cannot be assigned to") }
+            let v = check_as(p, edit c, v, q.ty)?
+            when op {
+                Some(o) => arith_ok(o, q.ty, s.span)?
+                None => {}
+            }
+            Ok(TsAssign(q, op, v, s.span))
+        }
+        StWhile(cond, b) => {
+            let cond = check_as(p, edit c, cond, prim("Bool"))?
+            let forever = when cond.kind { TBool(true) => true, _ => false }
+            let b = loop_body(p, edit c, b, false, edit broke)?
+            never = forever && !broke
+            Ok(TsWhile(cond, b))
+        }
+        StRange(n, a, b, body, par) => {
+            if par { need_effect(edit c, "Thread", "parallel", s.span)? }
+            when check_pair(p, edit c, a, b)? {
+                Two(a, b) => {
+                    if !a.ty.is_int() { return err(a.span, "a range needs integers, found `{show(a.ty)}`") }
+                    push_scope(edit c)
+                    let l = add_local(edit c, n, a.ty.clone(), false, Owned)
+                    let r = loop_body(p, edit c, body, par, edit broke)
+                    pop_scope(edit c)
+                    Ok(TsRange(l, a, b, r?, par))
+                }
+            }
+        }
+        StEach(index, n, m, xs, body, par) => {
+            if par { need_effect(edit c, "Thread", "parallel", s.span)? }
+            if m == Own { return err_help(xs.span, "`for ... in take` is not supported yet", "take elements with `while` and `pop`") }
+            let xs = check(p, edit c, xs, None)?
+            if !xs.ty.is("List") {
+                return err_help(xs.span, "cannot loop over `{show(xs.ty)}`", "loop over a list, or a range such as `0..10`")
+            }
+            if m == Mut && !is_place(xs) { return err(xs.span, "`edit` needs a variable, not a temporary value") }
+            let el = xs.ty.args[0].clone()
+            let kind = bind_kind(p, edit c, m, el)
+            push_scope(edit c)
+            let ix = if index == "" { -1 } else { add_local(edit c, index, prim("Int"), false, Owned) }
+            let l = add_local(edit c, n, el, false, kind)
+            let r = loop_body(p, edit c, body, par, edit broke)
+            pop_scope(edit c)
+            Ok(TsEach(ix, l, m, xs, r?, par))
+        }
+        StExpr(e) => {
+            let e = effect_expr(p, edit c, e)?
+            never = e.ty.is("Never")
+            Ok(TsExpr(e))
+        }
+    }
+}
+/// How a loop variable or pattern binding refers to its value.
+vow bind_kind(p: Program, c: edit Checker, m: Mode, ty: Ty) -> LocalKind {
+    when m {
+        Mut => RefMut
+        Borrow => if is_copy(p, edit c, ty) { Owned } else { Ref }
+        Own => Owned
+    }
+}
+
+/// Literals take their type from whatever they are combined with.
+vow is_literal(e: Expr) -> Bool {
+    when e.kind {
+        EInt(_) => true
+        EList(_) => true
+        EName(n) => n == "None"
+        ENeg(x) => is_literal(*x)
+        EBin(_, a, b) => is_literal(*a) && is_literal(*b)
+        _ => false
+    }
+}
+vow check_pair(p: Program, c: edit Checker, a: Expr, b: Expr) -> Result<Pair, Diag> {
+    if is_literal(a) && !is_literal(b) {
+        let r = check(p, edit c, b, None)?
+        let l = check_as(p, edit c, a, r.ty)?
+        return Ok(Two(l, r))
+    }
+    let l = check(p, edit c, a, None)?
+    let r = check_as(p, edit c, b, l.ty)?
+    Ok(Two(l, r))
+}
+vow is_order(op: Op) -> Bool { op == Lt || op == Le || op == Gt || op == Ge }
+
+vow arith_ok(op: Op, t: Ty, span: Span) -> Result<Unit, Diag> {
+    let float = op == Add || op == Sub || op == Mul || op == Div || is_order(op)
+    let text = op == Add || is_order(op)
+    if t.is_int() || (float && t.is("Float")) || (text && t.is("String")) { return Ok(unit()) }
+    err(span, "this operator does not work on `{show(t)}`")
+}
+
+vow check_bin(p: Program, c: edit Checker, op: Op, a: Expr, b: Expr, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    if op == And || op == Or {
+        let l = check_as(p, edit c, a, prim("Bool"))?
+        let r = check_as(p, edit c, b, prim("Bool"))?
+        return Ok(mk(TBin(op, box(l), box(r)), prim("Bool"), span))
+    }
+    if op == Shl || op == Shr {
+        let l = check(p, edit c, a, want)?
+        let r = check(p, edit c, b, None)?
+        arith_ok(op, l.ty, a.span)?
+        arith_ok(op, r.ty, b.span)?
+        let ty = l.ty.clone()
+        return Ok(mk(TBin(op, box(l), box(r)), ty, span))
+    }
+    if op == Eq || op == Ne || is_order(op) {
+        return when check_pair(p, edit c, a, b)? {
+            Two(l, r) => {
+                if is_order(op) && !l.ty.is_int() && !l.ty.is("Float") && !l.ty.is("String") {
+                    return check_compare(p, edit c, op, l, r, span)
+                }
+                Ok(mk(TBin(op, box(l), box(r)), prim("Bool"), span))
+            }
+        }
+    }
+    let number = when want { Some(w) => w.is_int() || w.is("Float"), None => false }
+    var pair: Option<Pair> = None
+    if number {
+        let w = want.clone().unwrap_or(prim("Int"))
+        let x = check(p, edit c, a, want)?
+        if x.ty == w { pair = Some(Two(x, check_as(p, edit c, b, w)?)) }
+    }
+    let both = when take pair { Some(x) => x, None => check_pair(p, edit c, a, b)? }
+    when take both {
+        Two(l, r) => {
+            arith_ok(op, l.ty, span)?
+            let ty = l.ty.clone()
+            Ok(mk(TBin(op, box(l), box(r)), ty, span))
+        }
+    }
+}
+
+/// `a < b` on other types means `compare(a, b) < 0`.
+vow check_compare(p: Program, c: edit Checker, op: Op, l: take TExpr, r: take TExpr, span: Span) -> Result<TExpr, Diag> {
+    if !keeps_pact(p, c, l.ty, "Ordered") {
+        return err_help(span, "this operator does not work on `{show(l.ty)}`", keep_help(l.ty, "Ordered"))
+    }
+    let di = overloads(p, "compare", l.ty)[0]
+    var map: Map<String, Ty> = new_map()
+    unify(p.fns[di].params[0].ty, l.ty, p.fns[di].generics, edit map)
+    var targs: List<Ty> = []
+    for g in p.fns[di].generics { targs.push(map.get(g).unwrap_or(prim("Unit"))) }
+    let id = instance(p, edit c, di, targs, span)?
+    let m = if is_copy(p, edit c, l.ty) { Own } else { Borrow }
+    let int = prim("Int")
+    let call = mk(TCall(id, [TArg { mode: m, expr: l }, TArg { mode: m, expr: r }]), int.clone(), span)
+    Ok(mk(TBin(op, box(call), box(mk(TInt(num(0)), int, span))), prim("Bool"), span))
+}
+/// Versions of `name` that accept a first argument of type `t`, best first.
+vow overloads(p: Program, name: String, t: Ty) -> List<Int> {
+    var fits_: List<Int> = []
+    var loose: List<Int> = []
+    for k in p.fn_ix.get(name).unwrap_or([]) {
+        var m: Map<String, Ty> = new_map()
+        if p.fns[k].params.len() == 0 || !unify(p.fns[k].params[0].ty, t, p.fns[k].generics, edit m) { continue }
+        if p.fns[k].generics.contains(p.fns[k].params[0].ty.name) { loose.push(k) } else { fits_.push(k) }
+    }
+    for k in loose { fits_.push(k) }
+    fits_
+}
+
+/// Uses a local, noting which closures capture it.
+vow use_local(c: edit Checker, l: Int, span: Span) -> TExpr {
+    for f in edit c.frames { if l < f.first && !f.caps.contains(l) { f.caps.push(l) } }
+    mk(TLocal(l), c.locals[l].ty.clone(), span)
+}
+
+/// Finds variant `v`, using the expected type to settle ambiguity.
+vow find_variant(p: Program, v: String, owner: String, want: Option<Ty>) -> Option<VariantRef> {
+    let list = p.variants.get(v)?
+    let hint = if owner != "" { owner.clone() } else { when want { Some(t) => t.name.clone(), None => "" } }
+    for r in list { if r.adt == hint { return Some(r.clone()) } }
+    if owner == "" && list.len() == 1 { Some(list[0].clone()) } else { None }
+}
+vow variant_arity(p: Program, r: VariantRef) -> Int {
+    p.adts[p.adt_ix.get(r.adt).unwrap_or(0)].variants[r.index].fields.len()
+}
+
+/// Builds variant `idx` of `d` from `vals[skip..]`; `ix` gives their fields.
+vow make(p: Program, c: edit Checker, d: AdtDecl, idx: Int, vals: List<Arg>, skip: Int, ix: List<Int>, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    var map: Map<String, Ty> = new_map()
+    when want {
+        Some(w) => { if w.name == d.name { map = type_map(d.generics, w.args) } }
+        None => {}
+    }
+    var out: List<TInit> = []
+    for k in 0..ix.len() {
+        let v = check_arg(p, edit c, vals[k + skip].expr, d.variants[idx].fields[ix[k]].ty, d.generics, edit map, Own)?
+        out.push(TInit { field: ix[k], value: v })
+    }
+    var args: List<Ty> = []
+    for g in d.generics {
+        when map.get(g) {
+            Some(t) => args.push(t)
+            None => return err_help(span, "cannot tell what `{g}` is in `{d.name}` here", "add a type, for example: let x: Option<Int> = None")
+        }
+    }
+    let ty = Ty { name: d.name.clone(), args: args }
+    adt_at(p, edit c, ty, span)?
+    Ok(mk(TMake(idx, out), ty, span))
+}
+
+/// Whether every type parameter in `t` is known.
+vow is_bound(t: TypeExpr, gens: List<String>, map: Map<String, Ty>) -> Bool {
+    if gens.contains(t.name) && !map.contains(t.name) { return false }
+    for a in t.args { if !is_bound(a, gens, map) { return false } }
+    true
+}
+/// Checks an argument against a possibly generic declared type.
+vow check_arg(p: Program, c: edit Checker, e: Expr, t: TypeExpr, gens: List<String>, map: edit Map<String, Ty>, mode: Mode) -> Result<TExpr, Diag> {
+    if is_bound(t, gens, map) {
+        let ty = resolve(p, edit c, t, map)?
+        return check_passed(p, edit c, e, ty, mode)
+    }
+    let literal = when e.kind { EClosure(_, _, _) => true, _ => is_fn_name(p, c, e) }
+    var v = if is_fn(t.name) && literal {
+        var known: List<Option<Ty>> = []
+        for a in t.args { known.push(if is_bound(a, gens, map) { Some(resolve(p, edit c, a, map)?) } else { None }) }
+        check_closure(p, edit c, e, Some(Hint { sig: t.name.clone(), tys: known }), mode)?
+    } else {
+        if is_fn(t.name) { c.lending = mode }
+        check(p, edit c, e, None)?
+    }
+    fit(edit c, edit v, t, gens, edit map, mode)?
+    Ok(v)
+}
+vow fit(c: edit Checker, v: edit TExpr, t: TypeExpr, gens: List<String>, map: edit Map<String, Ty>, mode: Mode) -> Result<Unit, Diag> {
+    if is_fn(t.name) { settle(edit c, edit v, t.name, mode != Own)? }
+    if v.ty.is("Never") || unify(t, v.ty, gens, edit map) { return Ok(unit()) }
+    err(v.span, "expected `{show_declared(t, map)}`, found `{show(v.ty)}`")
+}
+vow show_declared(t: TypeExpr, map: Map<String, Ty>) -> String {
+    let n = when map.get(t.name) { Some(ty) => show(ty), None => t.name.clone() }
+    type_text(n, t.args.map(|a| show_declared(a, map)))
+}
+
+vow check_call(p: Program, c: edit Checker, name: String, all: List<Arg>, method: Bool, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    let cands = when p.fn_ix.get(name) { Some(l) => l, None => return unknown(span, "function", name, p.fn_ix.keys) }
+    // Overloads are chosen by the type of the first argument.
+    var first: Option<TExpr> = None
+    var pick = cands[0]
+    if cands.len() > 1 {
+        if all.len() == 0 { return err(span, "`{name}` needs an argument") }
+        let v = check(p, edit c, all[0].expr, None)?
+        let list = overloads(p, name, v.ty)
+        if list.len() > 0 { pick = list[0] } else { return err(span, "no version of `{name}` accepts `{show(v.ty)}`") }
+        first = Some(v)
+    }
+    finish_call(p, edit c, pick, p.fns[pick], all, method, first, want, span)
+}
+vow finish_call(p: Program, c: edit Checker, di: Int, d: FnDecl, all: List<Arg>, method: Bool, checked: take Option<TExpr>, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    var first = checked
+    if d.params.len() != all.len() {
+        return err(span, "`{d.name}` takes {d.params.len()} argument(s), found {all.len()}")
+    }
+    var map: Map<String, Ty> = new_map()
+    when want {
+        Some(w) => when d.ret {
+            Some(r) => {
+                var m: Map<String, Ty> = new_map()
+                if unify(r, w, d.generics, edit m) { map = m }
+            }
+            None => {}
+        }
+        None => {}
+    }
+    // The receiver's type is a better source than the expected result.
+    when first {
+        Some(v) => {
+            var m: Map<String, Ty> = new_map()
+            unify(d.params[0].ty, v.ty, d.generics, edit m)
+            for i in 0..m.len() { map.insert(m.keys[i].clone(), m.values[i].clone()) }
+        }
+        None => {}
+    }
+    var out: List<TArg> = []
+    for i in 0..all.len() {
+        let pm = d.params[i].mode
+        let v = when take replace(edit first, None) {
+            Some(given) => {
+                var v = given
+                fit(edit c, edit v, d.params[i].ty, d.generics, edit map, pm)?
+                v
+            }
+            None => check_arg(p, edit c, all[i].expr, d.params[i].ty, d.generics, edit map, pm)?
+        }
+        out.push(pass_arg(p, edit c, d.name, pm, if method && i == 0 { None } else { Some(all[i].mode) }, v, all[i].expr.span)?)
+    }
+    var targs: List<Ty> = []
+    for g in d.generics {
+        when map.get(g) {
+            Some(t) => targs.push(t)
+            None => return err_help(span, "cannot tell what type `{g}` should be here", "add a type to the variable, for example: let xs: List<Int> = ...")
+        }
+    }
+    for b in d.bounds {
+        let t = map.get(b.param).unwrap_or(prim("Unit"))
+        if !keeps_pact(p, c, t, b.pact_) {
+            return err_help(span, "`{d.name}` needs a type that keeps `{b.pact_}`, and `{show(t)}` does not", keep_help(t, b.pact_))
+        }
+    }
+    for e in d.effects { need_effect(edit c, e, d.name, span)? }
+    let ret = when d.ret { Some(t) => resolve(p, edit c, t, map)?, None => prim("Unit") }
+    if d.kind == Builtin && d.name == "clone" {
+        var seen: List<Ty> = []
+        if has_task(p, edit c, targs[0], edit seen) {
+            return err_help(span, "cannot clone `{show(targs[0])}`, because a task or function value has only one owner", "share the data it needs instead, or make another one")
+        }
+    }
+    let id = instance(p, edit c, di, targs, span)?
+    Ok(mk(TCall(id, out), ret, span))
+}
+/// Checks how an argument is passed.
+vow pass_arg(p: Program, c: edit Checker, name: String, mode: Mode, mark: Option<Mode>, v: take TExpr, span: Span) -> Result<TArg, Diag> {
+    when mark {
+        Some(m) => {
+            if mode == Mut && m != Mut { return err_help(span, "`{name}` changes this argument", "write `edit` before it to show that at the call") }
+            if mode != Mut && m == Mut { return err_help(span, "`{name}` does not change this argument", "remove `edit`") }
+        }
+        None => {}
+    }
+    let lent = when v.kind { TClosure(k) => k.mode == Mut, _ => false }
+    if mode == Mut && !is_place(v) && !lent { return err_help(span, "`edit` needs a variable, not a temporary value", "store it in a `var` first") }
+    if mode == Mut && c.contract { return err(span, "a contract cannot change anything") }
+    Ok(TArg { mode: if mode == Borrow && is_copy(p, edit c, v.ty) { Own } else { mode }, expr: v })
+}
+/// Calls a function value with `list[skip..]`.
+vow check_apply(p: Program, c: edit Checker, f: take TExpr, name: String, list: List<Arg>, skip: Int, span: Span) -> Result<TExpr, Diag> {
+    if !is_fn(f.ty.name) { return err(f.span, "this is `{show(f.ty)}`, not a function") }
+    let ty = f.ty.clone()
+    let ms = modes(ty.name)
+    if ms.len() != list.len() - skip { return err(span, "`{name}` takes {ms.len()} argument(s), found {list.len() - skip}") }
+    // Only a borrowed function can have been lent as `edit`.
+    let m = when f.kind { TLocal(l) => if c.locals[l].kind == RefMut { Mut } else { Borrow }, _ => Borrow }
+    var out = [TArg { mode: m, expr: f }]
+    for i, m in ms {
+        let v = check_passed(p, edit c, list[i + skip].expr, ty.args[i], m)?
+        out.push(pass_arg(p, edit c, name, m, Some(list[i + skip].mode), v, list[i + skip].expr.span)?)
+    }
+    for e in effects(ty.name) { need_effect(edit c, e, name, span)? }
+    Ok(mk(TApply(out), ty.args[ty.args.len() - 1].clone(), span))
+}
+/// Whether `e` names a function rather than a variable.
+vow is_fn_name(p: Program, c: Checker, e: Expr) -> Bool {
+    when e.kind {
+        EName(n) => !is_some(lookup(c, n)) && !p.const_ix.contains(n) && !p.variants.contains(n) && p.fn_ix.contains(n)
+        _ => false
+    }
+}
+record Lambda { ps: List<CParam>, ret: Option<TypeExpr>, body: Expr }
+
+/// A function's name used as a value is short for a closure calling it.
+vow named_fn(p: Program, n: String, hint: Option<Hint>, span: Span) -> Result<Lambda, Diag> {
+    var ps: List<CParam> = []
+    var ms: List<Mode> = []
+    var ret: Option<TypeExpr> = None
+    when hint {
+        Some(h) => {
+            ms = modes(h.sig)
+            for i in 0..ms.len() { ps.push(CParam { name: "a{i}", mode: Borrow, ty: None, span: span }) }
+        }
+        None => {
+            let all = p.fn_ix.get(n).unwrap_or([])
+            if all.len() > 1 || p.fns[all[0]].generics.len() > 0 {
+                return err_help(span, "cannot tell which version of `{n}` is meant", "write a closure with a type, for example: |x: Int| {n}(x)")
+            }
+            for i, q in p.fns[all[0]].params {
+                ms.push(q.mode)
+                ps.push(CParam { name: "a{i}", mode: q.mode, ty: Some(q.ty.clone()), span: span })
+            }
+            ret = when p.fns[all[0]].ret { Some(r) => Some(r.clone()), None => Some(TypeExpr { name: "Unit", args: [], span: span }) }
+        }
+    }
+    var list: List<Arg> = []
+    for i, q in ps {
+        list.push(Arg { mode: if ms[i] == Mut { Mut } else { Borrow }, expr: Expr { kind: EName(q.name.clone()), span: span } })
+    }
+    Ok(Lambda { ps: ps, ret: ret, body: Expr { kind: ECall(n.clone(), list), span: span } })
+}
+vow hint_of(want: Option<Ty>) -> Option<Hint> {
+    let t = want.clone()?
+    if is_fn(t.name) { Some(Hint { sig: t.name.clone(), tys: t.args.map(|a| Some(a.clone())) }) } else { None }
+}
+vow check_closure(p: Program, c: edit Checker, e: Expr, hint: Option<Hint>, mode: Mode) -> Result<TExpr, Diag> {
+    let span = e.span
+    let f = when e.kind {
+        EClosure(ps, ret, body) => Lambda { ps: ps.clone(), ret: ret.clone(), body: (*body).clone() }
+        EName(n) => named_fn(p, n, hint, span)?
+        _ => panic("not a function value")
+    }
+    var given: List<Mode> = []
+    when hint {
+        Some(h) => {
+            given = modes(h.sig)
+            if given.len() != f.ps.len() {
+                return err(span, "this function takes {f.ps.len()} argument(s), but {given.len()} are needed here")
+            }
+        }
+        None => {}
+    }
+    let map = c.subst.clone()
+    let owned = mode == Own
+    let first = c.locals.len()
+    // Holds the place of a parameter, so that every closure has its own `first`.
+    c.locals.push(Local { name: "", ty: prim("Unit"), mutable: false, kind: Owned })
+    var ms: List<Mode> = []
+    var tys: List<Ty> = []
+    var names: Map<String, Int> = new_map()
+    var params: List<Int> = []
+    for i, q in f.ps {
+        var m = q.mode
+        var known: Option<Ty> = None
+        when q.ty {
+            Some(t) => known = Some(resolve(p, edit c, t, map)?)
+            None => when hint {
+                Some(h) => {
+                    known = h.tys[i].clone()
+                    m = given[i]
+                }
+                None => {}
+            }
+        }
+        let ty = when take known {
+            Some(t) => t
+            None => return err_help(q.span, "cannot tell the type of `{q.name}`", "write it, for example: |{q.name}: Int|")
+        }
+        let kind = bind_kind(p, edit c, m, ty)
+        let l = c.locals.len()
+        if names.contains(q.name) { return err(q.span, "parameter `{q.name}` appears twice") }
+        names.insert(q.name.clone(), l)
+        if m == Mut && is_fn(ty.name) { c.loans.push(l) }
+        c.locals.push(Local { name: q.name.clone(), ty: ty.clone(), mutable: false, kind: kind })
+        params.push(l)
+        ms.push(m)
+        tys.push(ty)
+    }
+    let want = when f.ret {
+        Some(t) => Some(resolve(p, edit c, t, map)?)
+        None => when hint { Some(h) => h.tys[f.ps.len()].clone(), None => None }
+    }
+    // A lent closure runs inside the call, so its effects are ours.
+    var allowed: Option<List<String>> = None
+    if owned { when hint { Some(h) => allowed = Some(effects(h.sig)), None => {} } }
+    c.scopes.push(names)
+    c.frames.push(Frame { first: first, owned: owned, allowed: allowed, used: [], caps: [] })
+    let loops = replace(edit c.loops, [])
+    let par = replace(edit c.parallel_, 0)
+    let old_ret = replace(edit c.ret, want.clone().unwrap_or(prim("Unit")))
+    let known = replace(edit c.ret_known, is_some(want))
+    let r = check_tail(p, edit c, f.body, want)
+    c.ret_known = known
+    c.ret = old_ret
+    c.parallel_ = par
+    c.loops = loops
+    c.scopes.pop()
+    let frame = when c.frames.pop() { Some(f) => f, None => panic("no closure") }
+    let body = r?
+    let ret = when take want {
+        Some(t) => t
+        None => {
+            if body.ty.is("Never") { return err_help(span, "cannot tell what this function returns", "write it, for example: |x| -> Int \{ ... \}") }
+            body.ty.clone()
+        }
+    }
+    let es = when hint { Some(h) => effects(h.sig), None => sorted_effects(frame.used) }
+    tys.push(ret.clone())
+    let k = Closure { mode: mode, first: first, end: c.locals.len(), params: params, caps: frame.caps.clone(), ret: ret, body: box(body) }
+    Ok(mk(TClosure(k), Ty { name: signature(ms, es), args: tys }, span))
+}
+vow known_ret(c: Checker, span: Span) -> Result<Unit, Diag> {
+    if c.ret_known { return Ok(unit()) }
+    err_help(span, "cannot tell what this function returns", "write it, for example: |x| -> Int \{ ... \}")
+}
+
+vow need_effect(c: edit Checker, e: String, name: String, span: Span) -> Result<Unit, Diag> {
+    // A function value that is kept carries its effects in its type.
+    var i = c.frames.len()
+    while i > 0 {
+        i -= 1
+        if !c.frames[i].owned { continue }
+        let fine = when c.frames[i].allowed { Some(a) => a.contains(e), None => true }
+        if !fine {
+            return err_help(span, "`{name}` uses {e}, but the type of this function value does not allow it", "add `uses {e}` to that type")
+        }
+        if !c.frames[i].used.contains(e) { c.frames[i].used.push(e.clone()) }
+        return Ok(unit())
+    }
+    if c.effects.contains(e) { return Ok(unit()) }
+    if c.contract { return err(span, "a contract cannot use {e}, but `{name}` does") }
+    var l = c.effects.clone()
+    l.push(e.clone())
+    err_help(span, "`{name}` uses {e}, but `{c.fname}` does not declare it", "add `uses {l.join(", ")}` to the signature of `{c.fname}`")
+}
+/// Whether cloning a `t` would have to clone a task or function.
+vow has_task(p: Program, c: edit Checker, t: Ty, seen: edit List<Ty>) -> Bool {
+    if t.is("Task") || is_fn(t.name) { return true }
+    if t.is("List") || t.is("Box") { return has_task(p, edit c, t.args[0], edit seen) }
+    // Cloning a channel only makes another handle.
+    if !is_adt(p, t) || seen.contains(t) { return false }
+    seen.push(t.clone())
+    let a = adt(p, edit c, t)
+    for i in 0..c.adts[a].variants.len() {
+        for j in 0..c.adts[a].variants[i].fields.len() {
+            let ft = c.adts[a].variants[i].fields[j].ty.clone()
+            if has_task(p, edit c, ft, edit seen) { return true }
+        }
+    }
+    false
+}
+vow check_spawn(p: Program, c: edit Checker, x: Expr, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    need_effect(edit c, "Thread", "spawn", span)?
+    var inner: Option<Ty> = None
+    when want {
+        Some(w) => { if w.is("Task") { inner = Some(w.args[0].clone()) } }
+        None => {}
+    }
+    let v = check(p, edit c, x, inner)?
+    let call = when x.kind { ECall(_, _) => true, EMethod(_, _) => true, _ => false }
+    when v.kind {
+        TCall(id, list) => {
+            if call {
+                for a in list {
+                    if a.mode == Mut {
+                        return err_help(a.expr.span, "a new thread cannot change a variable that belongs to this one", "give it the value and return the result, or use `for x in parallel edit`")
+                    }
+                }
+                if v.ty.is("Never") { return err(x.span, "this never returns, so there would be nothing to wait for") }
+                // The thread may outlive this scope, so closures take what they use.
+                var moved = list.clone()
+                for a in edit moved { when edit a.expr.kind { TClosure(k) => k.mode = Own, _ => {} } }
+                return Ok(mk(TSpawn(id, moved), Ty { name: "Task", args: [v.ty.clone()] }, span))
+            }
+        }
+        _ => {}
+    }
+    err_help(x.span, "`spawn` needs a function call", "for example: let task = spawn work(data)")
+}
+vow not_parallel(c: Checker, what: String, span: Span) -> Result<Unit, Diag> {
+    if c.parallel_ == 0 { return Ok(unit()) }
+    err_help(span, "{what} cannot leave a parallel loop, because other iterations are still running", "store the outcome in the item with `for x in parallel edit`, and look at it afterwards")
+}
+
+vow check_int(n: Num, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    let ty = when want { Some(t) => if t.is_int() { t.clone() } else { prim("Int") }, None => prim("Int") }
+    if !fits(n, ty.name) { return err(span, "{show_num(n)} does not fit in `{ty.name}`") }
+    Ok(mk(TInt(n), ty, span))
+}
+
+vow check_name(p: Program, c: edit Checker, e: Expr, n: String, want: Option<Ty>, lending: Mode, span: Span) -> Result<TExpr, Diag> {
+    when lookup(c, n) {
+        Some(l) => {
+            if lending != Mut && c.loans.contains(l) {
+                return err_help(span, "`{n}` may change variables of the caller, so it can only be called or passed on", "pass it as `edit {n}`")
+            }
+            return Ok(use_local(edit c, l, span))
+        }
+        None => {}
+    }
+    when p.const_ix.get(n) {
+        Some(k) => {
+            if !c.busy.contains(n) {
+                c.busy.push(n.clone())
+                let old = replace(edit c.scopes, [new_map()])
+                let frames = replace(edit c.frames, [])
+                let ty = resolve(p, edit c, p.consts[k].ty, new_map())?
+                var e = check_as(p, edit c, p.consts[k].value, ty)?
+                c.scopes = old
+                c.frames = frames
+                c.busy.pop()
+                e.span = span
+                return Ok(e)
+            }
+        }
+        None => {}
+    }
+    when find_variant(p, n, "", want) {
+        Some(r) => {
+            let k = variant_arity(p, r)
+            if k > 0 { return err(span, "`{n}` needs {k} value(s)") }
+            return make(p, edit c, p.adts[p.adt_ix.get(r.adt).unwrap_or(0)], r.index, [], 0, [], want, span)
+        }
+        None => {}
+    }
+    if p.variants.contains(n) { return err_help(span, "several choices have a variant `{n}`", "write it as `ChoiceName.{n}`") }
+    if p.fn_ix.contains(n) { return check_closure(p, edit c, e, hint_of(want), lending) }
+    var names = p.const_ix.keys.clone()
+    for s in c.scopes { for k in s.keys { names.push(k.clone()) } }
+    unknown(span, "name", n, names)
+}
+
+/// The enum or struct named by the left side of `Name.thing`.
+vow type_owner(p: Program, c: Checker, e: Expr) -> String {
+    when e.kind {
+        EName(o) => if !is_some(lookup(c, o)) && p.adt_ix.contains(o) { o.clone() } else { "" }
+        _ => ""
+    }
+}
+vow check_variant(p: Program, c: edit Checker, n: String, owner: String, args: List<Arg>, skip: Int, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    when find_variant(p, n, owner, want) {
+        Some(r) => {
+            let k = variant_arity(p, r)
+            if k != args.len() - skip { return err(span, "`{n}` holds {k} value(s), found {args.len() - skip}") }
+            var ix: List<Int> = []
+            for i in 0..k { ix.push(i) }
+            make(p, edit c, p.adts[p.adt_ix.get(r.adt).unwrap_or(0)], r.index, args, skip, ix, want, span)
+        }
+        None => {
+            if owner == "" && p.variants.contains(n) {
+                return err_help(span, "several choices have a variant `{n}`", "write it as `ChoiceName.{n}(...)`")
+            }
+            unknown(span, "variant", n, p.variants.keys)
+        }
+    }
+}
+vow check_field(p: Program, c: edit Checker, x: Expr, f: String, span: Span) -> Result<TExpr, Diag> {
+    let v = check(p, edit c, x, None)?
+    if !is_adt(p, v.ty) { return err(span, "`{show(v.ty)}` has no fields") }
+    let n = v.ty.name.clone()
+    let a = adt_at(p, edit c, v.ty, span)?
+    if c.adts[a].is_enum { return err_help(span, "`{n}` is a choice", "look inside it with `when`") }
+    var names: List<String> = []
+    for i in 0..c.adts[a].variants[0].fields.len() {
+        if c.adts[a].variants[0].fields[i].name == f {
+            let ty = c.adts[a].variants[0].fields[i].ty.clone()
+            return Ok(mk(TField(box(v), i), ty, span))
+        }
+        names.push(c.adts[a].variants[0].fields[i].name.clone())
+    }
+    if p.fn_ix.contains(f) { return err_help(span, "`{n}` has no field `{f}`", "to call the function, write `.{f}()`") }
+    unknown(span, "field", f, names)
+}
+vow check_struct(p: Program, c: edit Checker, n: String, names: List<String>, vals: List<Arg>, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    let di = when p.adt_ix.get(n) { Some(d) => d, None => return unknown(span, "type", n, p.adt_ix.keys) }
+    if p.adts[di].is_enum { return err(span, "`{n}` is a choice; use one of its variants") }
+    var fields: List<String> = []
+    for f in p.adts[di].variants[0].fields { fields.push(f.name.clone()) }
+    var ix: List<Int> = []
+    for k in 0..names.len() {
+        var at = -1
+        for i in 0..fields.len() { if fields[i] == names[k] { at = i } }
+        if at < 0 { return unknown(vals[k].expr.span, "field", names[k], fields) }
+        if ix.contains(at) { return err(vals[k].expr.span, "field `{names[k]}` is set twice") }
+        ix.push(at)
+    }
+    var missing: List<String> = []
+    for i in 0..fields.len() { if !ix.contains(i) { missing.push("`{fields[i]}`") } }
+    if missing.len() > 0 { return err(span, "missing field(s) {missing.join(", ")} in `{n}`") }
+    make(p, edit c, p.adts[di], 0, vals, 0, ix, want, span)
+}
+
+vow check(p: Program, c: edit Checker, e: Expr, want: Option<Ty>) -> Result<TExpr, Diag> {
+    let span = e.span
+    let lending = replace(edit c.lending, Own)
+    when e.kind {
+        EInt(v) => {
+            if wants(want, "Float") { return Ok(mk(TFloat("{v}.0"), prim("Float"), span)) }
+            check_int(num(v), want, span)
+        }
+        EFloat(t) => Ok(mk(TFloat(t.clone()), prim("Float"), span))
+        EByte(b) => Ok(mk(TInt(num(b as U64)), prim("U8"), span))
+        EBool(b) => Ok(mk(TBool(b), prim("Bool"), span))
+        EStr(parts) => {
+            if parts.len() == 1 {
+                when parts[0] {
+                    PartLit(t) => return Ok(mk(TStr(t.clone()), prim("String"), span))
+                    _ => {}
+                }
+            }
+            var out: List<TPart> = []
+            for q in parts {
+                when q {
+                    PartLit(t) => out.push(TPartLit(t.clone()))
+                    PartExpr(x) => out.push(TPartExpr(check(p, edit c, x, None)?))
+                }
+            }
+            Ok(mk(TInterp(out), prim("String"), span))
+        }
+        EName(n) => check_name(p, edit c, e, n, want, lending, span)
+        ENeg(x) => {
+            let lit = when (*x).kind { EInt(v) => Some(v), _ => None }
+            when lit {
+                Some(v) => {
+                    if wants(want, "Float") { return Ok(mk(TFloat("-{v}.0"), prim("Float"), span)) }
+                    return check_int(negate(num(v)), want, span)
+                }
+                None => {}
+            }
+            let v = check(p, edit c, *x, want)?
+            if !v.ty.is("Float") && !(v.ty.is_int() && is_signed(v.ty.name)) { return err(span, "cannot negate `{show(v.ty)}`") }
+            let ty = v.ty.clone()
+            Ok(mk(TNeg(box(v)), ty, span))
+        }
+        ENot(x) => {
+            let v = check_as(p, edit c, *x, prim("Bool"))?
+            Ok(mk(TNot(box(v)), prim("Bool"), span))
+        }
+        EBitNot(x) => {
+            let v = check(p, edit c, *x, want)?
+            arith_ok(BitAnd, v.ty, span)?
+            let ty = v.ty.clone()
+            Ok(mk(TBitNot(box(v)), ty, span))
+        }
+        EDeref(x) => {
+            let v = check(p, edit c, *x, None)?
+            if !v.ty.is("Box") { return err(span, "`*` opens a `Box`, but this is `{show(v.ty)}`") }
+            let ty = v.ty.args[0].clone()
+            Ok(mk(TDeref(box(v)), ty, span))
+        }
+        EBin(op, a, b) => check_bin(p, edit c, op, *a, *b, want, span)
+        EClosure(_, _, _) => check_closure(p, edit c, e, hint_of(want), lending)
+        EApply(f, list) => {
+            let f = check(p, edit c, *f, None)?
+            check_apply(p, edit c, f, "this function", list, 0, span)
+        }
+        ECall(n, list) => {
+            when lookup(c, n) {
+                Some(l) => {
+                    if is_fn(c.locals[l].ty.name) || !p.fn_ix.contains(n) {
+                        let f = use_local(edit c, l, span)
+                        return check_apply(p, edit c, f, n, list, 0, span)
+                    }
+                }
+                None => {}
+            }
+            if p.variants.contains(n) || is_upper(n) { return check_variant(p, edit c, n, "", list, 0, want, span) }
+            check_call(p, edit c, n, list, false, want, span)
+        }
+        EMethod(n, list) => {
+            let o = type_owner(p, c, list[0].expr)
+            if o != "" { return check_variant(p, edit c, n, o, list, 1, want, span) }
+            if !p.fn_ix.contains(n) {
+                return when check_field(p, edit c, list[0].expr, n, span) {
+                    Ok(f) => check_apply(p, edit c, f, n, list, 1, span)
+                    Err(_) => unknown(span, "function", n, p.fn_ix.keys)
+                }
+            }
+            check_call(p, edit c, n, list, true, want, span)
+        }
+        EField(x, f) => {
+            let o = type_owner(p, c, *x)
+            if o != "" { return check_variant(p, edit c, f, o, [], 0, want, span) }
+            check_field(p, edit c, *x, f, span)
+        }
+        EIndex(x, i) => {
+            let v = check(p, edit c, *x, None)?
+            let ix = check_as(p, edit c, *i, prim("Int"))?
+            if v.ty.is("List") {
+                let ty = v.ty.args[0].clone()
+                return Ok(mk(TIndex(box(v), box(ix)), ty, span))
+            }
+            if !v.ty.is("String") { return err(span, "cannot index into `{show(v.ty)}`") }
+            let id = instance(p, edit c, p.fn_ix.get("byte_at").unwrap_or([])[0], [], span)?
+            Ok(mk(TCall(id, [TArg { mode: Borrow, expr: v }, TArg { mode: Own, expr: ix }]), prim("U8"), span))
+        }
+        EStruct(n, names, vals) => check_struct(p, edit c, n, names, vals, want, span)
+        EList(xs) => {
+            var el: Option<Ty> = None
+            when want {
+                Some(w) => { if w.is("List") { el = Some(w.args[0].clone()) } }
+                None => {}
+            }
+            var out: List<TExpr> = []
+            for x in xs {
+                let v = when el { Some(t) => check_as(p, edit c, x, t)?, None => check(p, edit c, x, None)? }
+                if !is_some(el) && !v.ty.is("Never") { el = Some(v.ty.clone()) }
+                out.push(v)
+            }
+            when take el {
+                Some(t) => Ok(mk(TList(out), Ty { name: "List", args: [t] }, span))
+                None => err_help(span, "cannot tell what this empty list holds", "add a type, for example: let xs: List<Int> = []")
+            }
+        }
+        EIf(cond, t, other) => {
+            let cond = check_as(p, edit c, *cond, prim("Bool"))?
+            when other {
+                None => {
+                    if is_some(want) && !wants(want, "Unit") { return err(span, "this `if` needs an `else` to produce a value") }
+                    let t = check_block(p, edit c, t, Some(prim("Unit")))?
+                    Ok(mk(TIf(box(cond), box(t), None), prim("Unit"), span))
+                }
+                Some(f) => {
+                    let t = check_block(p, edit c, t, want)?
+                    var w = want.clone()
+                    if !is_some(w) && !t.ty.is("Never") { w = Some(t.ty.clone()) }
+                    let f = check_tail(p, edit c, *f, w)?
+                    if !t.ty.is("Never") && !f.ty.is("Never") && t.ty != f.ty { return mismatch(t.span, f.ty, t.ty) }
+                    let ty = if t.ty.is("Never") { f.ty.clone() } else { t.ty.clone() }
+                    Ok(mk(TIf(box(cond), box(t), Some(box(f))), ty, span))
+                }
+            }
+        }
+        EMatch(m, x, arms) => check_match(p, edit c, m, *x, arms, want, span)
+        EBlock(b) => check_block(p, edit c, b, want)
+        ECast(x, t, wrap) => {
+            let map = c.subst.clone()
+            let to = resolve(p, edit c, t, map)?
+            let v = check(p, edit c, *x, None)?
+            let from_ok = v.ty.is_int() || v.ty.is("Float")
+            let ok = if v.ty.is_int() && to.is_int() {
+                true
+            } else if wrap {
+                false
+            } else {
+                (from_ok && to.is("Float")) || ((from_ok || v.ty.is("Bool")) && to.is_int())
+            }
+            if !ok { return err(span, "cannot convert `{show(v.ty)}` to `{show(to)}` this way") }
+            Ok(mk(TCast(box(v), wrap), to, span))
+        }
+        ESpawn(x) => check_spawn(p, edit c, *x, want, span)
+        ETry(x) => {
+            not_parallel(c, "`?`", span)?
+            known_ret(c, span)?
+            let v = check(p, edit c, *x, None)?
+            if !v.ty.is("Option") && !v.ty.is("Result") {
+                return err(span, "`?` needs an `Option` or `Result`, found `{show(v.ty)}`")
+            }
+            if v.ty.name != c.ret.name || (v.ty.is("Result") && v.ty.args[1] != c.ret.args[1]) {
+                return err(span, "`?` on `{show(v.ty)}` cannot pass its failure on from a function returning `{show(c.ret)}`")
+            }
+            let ty = v.ty.args[0].clone()
+            Ok(mk(TTry(box(v)), ty, span))
+        }
+        EReturn(v) => {
+            if c.contract { return err(span, "a contract cannot return") }
+            not_parallel(c, "`return`", span)?
+            known_ret(c, span)?
+            let ret = c.ret.clone()
+            let v = when v {
+                Some(v) => Some(box(check_as(p, edit c, *v, ret)?))
+                None => {
+                    if !ret.is("Unit") { return err(span, "`{c.fname}` must return `{show(ret)}`") }
+                    None
+                }
+            }
+            Ok(mk(TReturn(v), prim("Never"), span))
+        }
+        EBreak => {
+            if c.loops.len() == 0 { return err(span, "there is no loop here") }
+            if c.loops.len() == c.parallel_ { not_parallel(c, "`break`", span)? }
+            let last = c.loops.len() - 1
+            c.loops[last] = true
+            Ok(mk(TBreak, prim("Never"), span))
+        }
+        EContinue => {
+            if c.loops.len() == 0 { return err(span, "there is no loop here") }
+            Ok(mk(TContinue, prim("Never"), span))
+        }
+    }
+}
+
+// ---- match ----
+
+vow check_match(p: Program, c: edit Checker, given: Mode, x: Expr, arms: List<Arm>, expected: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
+    let v = check(p, edit c, x, None)?
+    if given == Mut && !is_place(v) { return err(v.span, "`edit` needs a variable, not a temporary value") }
+    // Temporaries and copyable values are simply taken apart.
+    let mode = if given != Mut && (!is_place(v) || is_copy(p, edit c, v.ty)) { Own } else { given }
+    var want = expected.clone()
+    var out: List<TArm> = []
+    var never = true
+    for a in arms {
+        push_scope(edit c)
+        let pat = check_pat(p, edit c, a.pat, v.ty, mode)?
+        let t = check_tail(p, edit c, a.body, want)?
+        pop_scope(edit c)
+        if !t.ty.is("Never") {
+            never = false
+            if !is_some(want) { want = Some(t.ty.clone()) }
+        }
+        out.push(TArm { pat: pat, body: t })
+    }
+    var rows: List<List<TPat>> = []
+    let tys = [v.ty.clone()]
+    for i in 0..out.len() {
+        let row = [out[i].pat.clone()]
+        if !is_some(useful(p, edit c, rows, row, tys)) { return err(arms[i].pat.span, "this pattern can never match; earlier ones cover it") }
+        rows.push(row)
+    }
+    when useful(p, edit c, rows, [TpWild], tys) {
+        Some(w) => return err_help(span, "this `when` does not handle `{w[0]}`", "add an arm for it, or `_ => ...` for everything else")
+        None => {}
+    }
+    let ty = if never { prim("Never") } else { want.unwrap_or(prim("Never")) }
+    Ok(mk(TMatch(mode, box(v), out), ty, span))
+}
+
+vow check_pat(p: Program, c: edit Checker, q: Pat, ty: Ty, mode: Mode) -> Result<TPat, Diag> {
+    let ok = when q.kind {
+        PWild => true
+        PBind(_) => true
+        PInt(_) => ty.is_int()
+        PBool(_) => ty.is("Bool")
+        PStr(_) => ty.is("String")
+        PVariant(_, _) => is_adt(p, ty)
+    }
+    if !ok { return err(q.span, "this pattern cannot match a value of type `{show(ty)}`") }
+    when q.kind {
+        PWild => Ok(TpWild)
+        PBind(n) => {
+            if c.scopes[c.scopes.len() - 1].contains(n) { return err(q.span, "`{n}` is bound twice in this pattern") }
+            let kind = bind_kind(p, edit c, mode, ty)
+            Ok(TpBind(add_local(edit c, n, ty.clone(), false, kind)))
+        }
+        PInt(v) => {
+            if !fits(v, ty.name) { return err(q.span, "{show_num(v)} does not fit in `{ty.name}`") }
+            Ok(TpInt(v))
+        }
+        PBool(b) => Ok(TpBool(b))
+        PStr(t) => Ok(TpStr(t.clone()))
+        PVariant(n, sub) => {
+            let a = adt_at(p, edit c, ty, q.span)?
+            var at = -1
+            var names: List<String> = []
+            for i in 0..c.adts[a].variants.len() {
+                if c.adts[a].is_enum && c.adts[a].variants[i].name == n { at = i }
+                names.push(c.adts[a].variants[i].name.clone())
+            }
+            if at < 0 { return unknown(q.span, "`{ty.name}` variant", n, names) }
+            let k = c.adts[a].variants[at].fields.len()
+            if k != sub.len() { return err(q.span, "`{n}` holds {k} value(s), but the pattern has {sub.len()}") }
+            var out: List<TPat> = []
+            for i in 0..k {
+                let t = c.adts[a].variants[at].fields[i].ty.clone()
+                out.push(check_pat(p, edit c, sub[i], t, mode)?)
+            }
+            Ok(TpVariant(at, out, ty.clone()))
+        }
+    }
+}
+
+/// The outermost shape a pattern asks for.
+choice Ctor { CVariant(Int), CInt(Num), CBool(Bool), CStr(String) }
+
+vow ctor(q: TPat) -> Option<Ctor> {
+    when q {
+        TpVariant(i, _, _) => Some(CVariant(i))
+        TpInt(v) => Some(CInt(v))
+        TpBool(b) => Some(CBool(b))
+        TpStr(t) => Some(CStr(t.clone()))
+        _ => None
+    }
+}
+/// `row` with its first pattern opened up, or `None` if it is not a `k`.
+vow open_row(row: List<TPat>, k: Ctor, width: Int) -> Option<List<TPat>> {
+    var out: List<TPat> = []
+    when ctor(row[0]) {
+        None => out = filled(width, TpWild)
+        Some(x) => {
+            if x != k { return None }
+            when row[0] {
+                TpVariant(_, sub, _) => out = sub.clone()
+                _ => {}
+            }
+        }
+    }
+    for i in 1..row.len() { out.push(row[i].clone()) }
+    Some(out)
+}
+vow drop_first<T>(xs: List<T>) -> List<T> {
+    var out: List<T> = []
+    for i in 1..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+vow call_text(name: String, args: List<String>) -> String {
+    if args.len() == 0 { name.clone() } else { "{name}({args.join(", ")})" }
+}
+
+/// Finds a value matched by `q` but by none of `rows`, described as text.
+vow useful(p: Program, c: edit Checker, rows: List<List<TPat>>, q: List<TPat>, tys: List<Ty>) -> Option<List<String>> {
+    if q.len() == 0 { return if rows.len() == 0 { Some([]) } else { None } }
+    var a = -1
+    if is_adt(p, tys[0]) {
+        let i = adt(p, edit c, tys[0])
+        if c.adts[i].is_enum { a = i }
+    }
+    var every: List<Ctor> = []
+    if tys[0].is("Bool") { every = [CBool(true), CBool(false)] }
+    if a >= 0 { for i in 0..c.adts[a].variants.len() { every.push(CVariant(i)) } }
+    var seen: List<Ctor> = []
+    for r in rows { when ctor(r[0]) { Some(k) => seen.push(k), None => {} } }
+    var tries: List<Ctor> = []
+    when ctor(q[0]) {
+        Some(k) => tries.push(k)
+        None => {
+            var missing: Option<Ctor> = None
+            for k in every { if !is_some(missing) && !seen.contains(k) { missing = Some(k.clone()) } }
+            if every.len() > 0 && !is_some(missing) {
+                tries = every
+            } else {
+                // Some constructor is missing: only wildcard rows matter.
+                var rest: List<List<TPat>> = []
+                for r in rows { if !is_some(ctor(r[0])) { rest.push(drop_first(r)) } }
+                let w = useful(p, edit c, rest, drop_first(q), drop_first(tys))?
+                var name = "_"
+                when missing {
+                    Some(CVariant(i)) => {
+                        if seen.len() > 0 || every.len() == 1 {
+                            name = call_text(c.adts[a].variants[i].name, filled(c.adts[a].variants[i].fields.len(), "_"))
+                        }
+                    }
+                    Some(CBool(b)) => name = "{b}"
+                    _ => {}
+                }
+                var out = [name]
+                for x in w { out.push(x.clone()) }
+                return Some(out)
+            }
+        }
+    }
+    for k in tries {
+        var sub_tys: List<Ty> = []
+        var name = "_"
+        when k {
+            CVariant(i) => {
+                for f in c.adts[a].variants[i].fields { sub_tys.push(f.ty.clone()) }
+                name = c.adts[a].variants[i].name.clone()
+            }
+            CBool(b) => name = "{b}"
+            _ => {}
+        }
+        let width = sub_tys.len()
+        for i in 1..tys.len() { sub_tys.push(tys[i].clone()) }
+        var sub: List<List<TPat>> = []
+        for r in rows { when open_row(r, k, width) { Some(x) => sub.push(x), None => {} } }
+        when useful(p, edit c, sub, open_row(q, k, width).unwrap_or([]), sub_tys) {
+            Some(w) => {
+                var inner: List<String> = []
+                for i in 0..width { inner.push(w[i].clone()) }
+                var out = [call_text(name, inner)]
+                for i in width..w.len() { out.push(w[i].clone()) }
+                return Some(out)
+            }
+            None => {}
+        }
+    }
+    None
+}

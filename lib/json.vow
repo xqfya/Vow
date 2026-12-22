@@ -1,0 +1,239 @@
+// JSON: reading, looking things up, and writing.
+
+choice Json {
+    Null
+    JBool(Bool)
+    /// Kept as written, so that long whole numbers stay exact.
+    JNumber(String)
+    JString(String)
+    JList(List<Json>)
+    JObject(List<Member>)
+}
+record Member { name: String, value: Json }
+
+record JsonReader { text: String, at: Int, depth: Int }
+
+vow parse_json(text: String) -> Result<Json, String> {
+    var r = JsonReader { text: text.clone(), at: 0, depth: 0 }
+    if text.len() > 2 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { r.at = 3 }
+    let v = r.json_value()?
+    r.json_space()
+    if r.at < r.text.len() { return Err("unexpected text at byte {r.at}") }
+    Ok(v)
+}
+vow json_peek(r: JsonReader) -> U8 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+vow json_space(r: edit JsonReader) { while r.at < r.text.len() && is_space(r.text[r.at]) { r.at += 1 } }
+vow json_word(r: edit JsonReader, word: String, value: take Json) -> Result<Json, String> {
+    if !r.text.has_at(r.at, word) { return Err("unexpected text at byte {r.at}") }
+    r.at += word.len()
+    Ok(value)
+}
+vow json_value(r: edit JsonReader) -> Result<Json, String> {
+    r.json_space()
+    if r.depth > 200 { return Err("nested too deeply") }
+    let c = r.json_peek()
+    if c == '"' { return Ok(JString(r.json_string()?)) }
+    if c == 't' { return r.json_word("true", JBool(true)) }
+    if c == 'f' { return r.json_word("false", JBool(false)) }
+    if c == 'n' { return r.json_word("null", Null) }
+    if c == '[' || c == '\{' { return r.json_group(c == '[') }
+    let start = r.at
+    while r.at < r.text.len() && (is_digit(r.text[r.at]) || r.text[r.at] == '-' || r.text[r.at] == '+' || r.text[r.at] == '.' || r.text[r.at] == 'e' || r.text[r.at] == 'E') { r.at += 1 }
+    let n = r.text.slice(start, r.at)
+    if !is_some(parse_float(n)) { return Err("unexpected text at byte {start}") }
+    Ok(JNumber(n))
+}
+vow json_group(r: edit JsonReader, list: Bool) -> Result<Json, String> {
+    let end = if list { ']' } else { '\}' }
+    var items: List<Json> = []
+    var members: List<Member> = []
+    r.at += 1
+    r.depth += 1
+    r.json_space()
+    var more = r.json_peek() != end
+    while more {
+        if list {
+            items.push(r.json_value()?)
+        } else {
+            r.json_space()
+            if r.json_peek() != '"' { return Err("expected a name at byte {r.at}") }
+            let name = r.json_string()?
+            r.json_space()
+            if r.json_peek() != ':' { return Err("expected `:` at byte {r.at}") }
+            r.at += 1
+            members.push(Member { name: name, value: r.json_value()? })
+        }
+        r.json_space()
+        more = r.json_peek() == ','
+        if more { r.at += 1 }
+    }
+    if r.json_peek() != end { return Err("expected a closing bracket at byte {r.at}") }
+    r.at += 1
+    r.depth -= 1
+    Ok(if list { JList(items) } else { JObject(members) })
+}
+vow json_string(r: edit JsonReader) -> Result<String, String> {
+    var out = ""
+    r.at += 1
+    while true {
+        let start = r.at
+        while r.at < r.text.len() && r.text[r.at] != '"' && r.text[r.at] != '\\' { r.at += 1 }
+        out += r.text.slice(start, r.at)
+        if r.at >= r.text.len() { return Err("text without an end") }
+        r.at += 1
+        if r.text[r.at - 1] == '"' { return Ok(out) }
+        let c = r.json_peek()
+        r.at += 1
+        when c {
+            'n' => out.push('\n')
+            't' => out.push('\t')
+            'r' => out.push('\r')
+            'b' => out.push(8)
+            'f' => out.push(12)
+            'u' => {
+                var code = r.json_hex()?
+                if code >= 0xD800 && code < 0xDC00 && r.text.has_at(r.at, "\\u") {
+                    r.at += 2
+                    let low = r.json_hex()?
+                    if low < 0xDC00 || low > 0xDFFF { return Err("half of a character at byte {r.at}") }
+                    code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+                }
+                out.push_char(code)
+            }
+            _ => {
+                if c != '"' && c != '\\' && c != '/' { return Err("unknown escape at byte {r.at}") }
+                out.push(c)
+            }
+        }
+    }
+}
+vow json_hex(r: edit JsonReader) -> Result<Int, String> {
+    var n = 0
+    for i in 0..4 {
+        let c = r.json_peek()
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return Err("expected a hex digit at byte {r.at}") }
+        n = n * 16 + (d as Int)
+        r.at += 1
+    }
+    Ok(n)
+}
+/// Adds a character as UTF-8.
+vow push_char(out: edit String, code: Int) {
+    if code < 0x80 {
+        out.push(code as U8)
+        return
+    }
+    if code < 0x800 {
+        out.push((0xC0 | code >> 6) as U8)
+    } else {
+        if code < 0x10000 {
+            out.push((0xE0 | code >> 12) as U8)
+        } else {
+            out.push((0xF0 | code >> 18) as U8)
+            out.push((0x80 | (code >> 12 & 63)) as U8)
+        }
+        out.push((0x80 | (code >> 6 & 63)) as U8)
+    }
+    out.push((0x80 | (code & 63)) as U8)
+}
+
+/// A member of an object, or `Null`.
+vow at(j: Json, name: String) -> Json {
+    when j {
+        JObject(ms) => { for m in ms { if m.name == name { return m.value.clone() } } }
+        _ => {}
+    }
+    Null
+}
+/// Whether an object has this member.
+vow has(j: Json, name: String) -> Bool { when j { JObject(ms) => ms.any(|m| m.name == name), _ => false } }
+/// The text in it, or "".
+vow text(j: Json) -> String { when j { JString(s) => s.clone(), JNumber(n) => n.clone(), _ => "" } }
+vow text_at(j: Json, name: String) -> String {
+    when j {
+        JObject(ms) => { for m in ms { if m.name == name { return m.value.text() } } }
+        _ => {}
+    }
+    ""
+}
+vow number(j: Json) -> Int { when j { JNumber(n) => parse_int(n).unwrap_or(0), _ => 0 } }
+vow truth(j: Json) -> Bool { when j { JBool(b) => b, _ => false } }
+vow items(j: Json) -> List<Json> { when j { JList(xs) => xs.clone(), _ => [] } }
+
+/// Changes or adds a member.
+vow set(j: edit Json, name: String, value: take Json) {
+    when edit j {
+        JObject(ms) => {
+            for m in edit ms {
+                if m.name == name {
+                    m.value = value
+                    return
+                }
+            }
+            ms.push(Member { name: name.clone(), value: value })
+        }
+        _ => {}
+    }
+}
+vow object(ms: take List<Member>) -> Json { JObject(ms) }
+vow field(name: String, value: String) -> Member { Member { name: name.clone(), value: JString(value.clone()) } }
+
+vow show_json(j: Json) -> String {
+    var out = ""
+    write_json(j, edit out, "\n")
+    out
+}
+/// `nl` is a line break plus the indent.
+vow write_json(j: Json, out: edit String, nl: String) {
+    when j {
+        Null => out += "null"
+        JBool(b) => out += "{b}"
+        JNumber(n) => out += n
+        JString(s) => quote_json(s, edit out)
+        JList(xs) => {
+            out += "["
+            for i, x in xs {
+                out += if i > 0 { ",{nl}  " } else { "{nl}  " }
+                write_json(x, edit out, "{nl}  ")
+            }
+            out += if xs.len() > 0 { "{nl}]" } else { "]" }
+        }
+        JObject(ms) => {
+            out += "\{"
+            for i, m in ms {
+                out += if i > 0 { ",{nl}  " } else { "{nl}  " }
+                quote_json(m.name, edit out)
+                out += ": "
+                write_json(m.value, edit out, "{nl}  ")
+            }
+            out += if ms.len() > 0 { "{nl}\}" } else { "\}" }
+        }
+    }
+}
+vow quote_json(s: String, out: edit String) {
+    out.push('"')
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '"' || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c == '\n' {
+            out += "\\n"
+        } else if c == '\t' {
+            out += "\\t"
+        } else if c == '\r' {
+            out += "\\r"
+        } else if c == 8 {
+            out += "\\b"
+        } else if c == 12 {
+            out += "\\f"
+        } else if c < 32 {
+            out += "\\u00"
+            out.push('0' + (c >> 4))
+            out.push(if c % 16 < 10 { '0' + c % 16 } else { 'a' + c % 16 - 10 })
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('"')
+}

@@ -1,0 +1,8 @@
+choice Tree { Leaf, Node(Box<Tree>, Box<Tree>) }
+vow build(d: Int) -> Tree { if d == 0 { Leaf } else { Node(box(build(d - 1)), box(build(d - 1))) } }
+vow count(t: Tree) -> Int { when t { Leaf => 1, Node(l, r) => 1 + count(*l) + count(*r) } }
+vow main() uses Console {
+    var total = 0
+    for i in 0..40 { total += count(build(16)) }
+    print("{total}")
+}

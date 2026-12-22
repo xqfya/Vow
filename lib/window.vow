@@ -1,0 +1,32 @@
+// One window, drawn by the program. Windows only for now.
+// Sizes are in units that grow with the display's scaling. Colours are
+// 0xAARRGGBB.
+
+/// Opens the window; `icon` is a PNG.
+builtin vow window_open(title: String, width: Int, height: Int, icon: String) -> Bool uses Window
+/// Waits up to `ms` for something to happen. Kinds: 1 press, 2 release, 3 move,
+/// 4 wheel (in `y`), 5 typed `text`, 6 key (`x`, and `y` is 1 with Ctrl),
+/// 7 resized, 8 asked to close.
+builtin vow window_event(ms: Int, kind: edit Int, x: edit Int, y: edit Int, text: edit String) -> Bool uses Window
+/// Starts a picture of the whole window, filled with `color`.
+builtin vow frame_begin(width: edit Int, height: edit Int, color: Int) -> Bool uses Window
+builtin vow frame_end() uses Window
+
+builtin vow draw_rect(x: Int, y: Int, w: Int, h: Int, radius: Int, color: Int) uses Window
+builtin vow draw_line(x1: Float, y1: Float, x2: Float, y2: Float, width: Float, color: Int) uses Window
+/// Limits drawing to a rectangle; a width of 0 lifts the limit.
+builtin vow draw_clip(x: Int, y: Int, w: Int, h: Int) uses Window
+/// `align`: 0 left, 1 centre, 2 right. One line in the middle of the
+/// rectangle, or several from its top if `wrap`.
+builtin vow draw_text_raw(text: String, x: Int, y: Int, w: Int, h: Int, size: Int, bold: Bool, align: Int, wrap: Bool, color: Int) uses Window
+builtin vow text_width(text: String, size: Int, bold: Bool) -> Int uses Window
+/// Decodes a PNG, JPEG or WebP; 0 if Windows cannot. One larger than `most` is
+/// shrunk to it, unless `most` is 0.
+builtin vow load_image(data: String, most: Int) -> Int uses Window
+/// Fills a square with round corners with a picture.
+builtin vow draw_icon(image: Int, x: Int, y: Int, size: Int, radius: Int) uses Window
+builtin vow draw_fade(x: Int, y: Int, w: Int, h: Int, top: Int, bottom: Int) uses Window
+/// Draws a picture, or the part of it at `sx, sy` if `sw` is above 0.
+builtin vow draw_image(image: Int, x: Int, y: Int, w: Int, h: Int, sx: Int, sy: Int, sw: Int, sh: Int) uses Window
+builtin vow copy_text(text: String) -> Bool uses Window
+builtin vow paste_into(out: edit String) -> Bool uses Window

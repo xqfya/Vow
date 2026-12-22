@@ -1,0 +1,176 @@
+// Reads zip files (and so jars). Damaged ones give `Err`, never a crash.
+
+record ZipEntry { name: String, method: Int, start: Int, packed: Int, size: Int }
+
+/// A little-endian number of `n` bytes, or -1 past the end.
+vow little(s: String, at: Int, n: Int) -> Int {
+    if at < 0 || at + n > s.len() { return -1 }
+    var v = 0
+    for i in 0..n { v = v | (s[at + i] as Int) << (i * 8) }
+    v
+}
+
+vow zip_entries(zip: String) -> Result<List<ZipEntry>, String> {
+    var end = zip.len() - 22
+    let last = max(0, zip.len() - 66000)
+    while end >= last && little(zip, end, 4) != 0x06054b50 { end -= 1 }
+    if end < last { return Err("not a zip file") }
+    var at = little(zip, end + 16, 4)
+    var out: List<ZipEntry> = []
+    for i in 0..little(zip, end + 10, 2) {
+        if little(zip, at, 4) != 0x02014b50 || at + 46 > zip.len() { return Err("damaged zip file") }
+        let name = little(zip, at + 28, 2)
+        let header = little(zip, at + 42, 4)
+        if at + 46 + name > zip.len() || header + 30 > zip.len() { return Err("damaged zip file") }
+        out.push(ZipEntry {
+            name: zip.slice(at + 46, at + 46 + name),
+            method: little(zip, at + 10, 2),
+            start: header + 30 + little(zip, header + 26, 2) + little(zip, header + 28, 2),
+            packed: little(zip, at + 20, 4),
+            size: little(zip, at + 24, 4),
+        })
+        at += 46 + name + little(zip, at + 30, 2) + little(zip, at + 32, 2)
+    }
+    Ok(out)
+}
+
+vow zip_read(zip: String, e: ZipEntry) -> Result<String, String> {
+    if e.start + e.packed > zip.len() { return Err("damaged zip file") }
+    if e.size > 256 << 20 { return Err("{e.name} is too large") }
+    let data = zip.slice(e.start, e.start + e.packed)
+    let out = if e.method == 0 { data } else if e.method == 8 { inflate(data, e.size)? } else { return Err("{e.name} is packed in an unknown way") }
+    if out.len() != e.size { return Err("{e.name} is damaged") }
+    Ok(out)
+}
+
+/// The file `name` in a zip, or `None`.
+vow zip_file(zip: String, name: String) -> Option<String> {
+    when zip_entries(zip) {
+        Ok(es) => { for e in es { if e.name == name { return when zip_read(zip, e) { Ok(s) => Some(s), Err(_) => None } } } }
+        Err(_) => {}
+    }
+    None
+}
+
+record Bits { data: String, at: Int, hold: Int, have: Int }
+
+/// The next `n` bits, or -1 at the end.
+vow bits(b: edit Bits, n: Int) -> Int {
+    while b.have < n {
+        if b.at >= b.data.len() { return -1 }
+        b.hold = b.hold | (b.data[b.at] as Int) << b.have
+        b.at += 1
+        b.have += 8
+    }
+    let v = b.hold & ((1 << n) - 1)
+    b.hold = b.hold >> n
+    b.have -= n
+    v
+}
+
+/// A Huffman code: how many codes have each length, and the symbols in order.
+record Codes { counts: List<Int>, symbols: List<Int> }
+
+vow make_codes(lengths: List<Int>) -> Codes {
+    var counts = filled(16, 0)
+    for l in lengths { counts[l] += 1 }
+    var place = filled(16, 0)
+    for l in 1..15 { place[l + 1] = place[l] + counts[l] }
+    var symbols = filled(lengths.len(), 0)
+    for s, l in lengths {
+        if l != 0 {
+            symbols[place[l]] = s
+            place[l] += 1
+        }
+    }
+    Codes { counts: counts, symbols: symbols }
+}
+/// The next symbol, or -1.
+vow symbol(b: edit Bits, c: Codes) -> Int {
+    var code = 0
+    var first = 0
+    var index = 0
+    for l in 1..16 {
+        let bit = bits(edit b, 1)
+        if bit < 0 { return -1 }
+        code = code | bit
+        let n = c.counts[l]
+        if code - n < first { return c.symbols[index + code - first] }
+        index += n
+        first = (first + n) * 2
+        code = code * 2
+    }
+    -1
+}
+
+vow inflate(data: String, limit: Int) -> Result<String, String> {
+    let bad = "damaged data"
+    let sizes = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let size_bits = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let backs = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    var b = Bits { data: data.clone(), at: 0, hold: 0, have: 0 }
+    var out = ""
+    var last = 0
+    while last == 0 {
+        last = bits(edit b, 1)
+        let kind = bits(edit b, 2)
+        if last < 0 || kind < 0 || kind == 3 { return Err(bad) }
+        if kind == 0 {
+            b.hold = 0
+            b.have = 0
+            let n = little(b.data, b.at, 2)
+            if n < 0 || b.at + 4 + n > b.data.len() { return Err(bad) }
+            out += b.data.slice(b.at + 4, b.at + 4 + n)
+            b.at += 4 + n
+            continue
+        }
+        var lengths: List<Int> = []
+        var first = 288
+        if kind == 1 {
+            for i in 0..288 { lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+            for i in 0..30 { lengths.push(5) }
+        } else {
+            first = bits(edit b, 5) + 257
+            let total = first + bits(edit b, 5) + 1
+            let n = bits(edit b, 4) + 4
+            var small = filled(19, 0)
+            for i in 0..n { small[order[i]] = max(0, bits(edit b, 3)) }
+            let codes = make_codes(small)
+            while lengths.len() < total {
+                let s = symbol(edit b, codes)
+                if s < 0 { return Err(bad) }
+                if s < 16 {
+                    lengths.push(s)
+                    continue
+                }
+                if s == 16 && lengths.len() == 0 { return Err(bad) }
+                let value = if s == 16 { lengths[lengths.len() - 1] } else { 0 }
+                let times = if s == 16 { bits(edit b, 2) + 3 } else if s == 17 { bits(edit b, 3) + 3 } else { bits(edit b, 7) + 11 }
+                for i in 0..times { lengths.push(value) }
+            }
+            if lengths.len() != total { return Err(bad) }
+        }
+        var near: List<Int> = []
+        var far: List<Int> = []
+        for i, l in lengths { if i < first { near.push(l) } else { far.push(l) } }
+        let near_codes = make_codes(near)
+        let far_codes = make_codes(far)
+        while true {
+            let s = symbol(edit b, near_codes)
+            if s == 256 { break }
+            if s < 0 || s > 285 || out.len() > limit { return Err(bad) }
+            if s < 256 {
+                out.push(s as U8)
+                continue
+            }
+            let n = sizes[s - 257] + bits(edit b, size_bits[s - 257])
+            let d = symbol(edit b, far_codes)
+            if d < 0 || d > 29 { return Err(bad) }
+            let back = backs[d] + bits(edit b, max(0, d / 2 - 1))
+            if back > out.len() || back < 1 { return Err(bad) }
+            for i in 0..n { out.push(out[out.len() - back]) }
+        }
+    }
+    Ok(out)
+}

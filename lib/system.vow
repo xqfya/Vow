@@ -1,0 +1,84 @@
+// The network, folders, secrets and other programs. Windows only for now.
+// Use it with: import "../lib/system.vow"
+
+/// Seconds since 1970.
+builtin vow now_unix() -> Int uses Clock
+
+/// Sends one request and adds the answer to `out`. Returns the HTTP status, or
+/// 0 if there was no complete answer. Only HTTPS, except to 127.0.0.1.
+/// `headers` holds lines such as "Accept: text/plain", ended by "\r\n".
+builtin vow http_into(method: String, url: String, headers: String, body: String, out: edit String) -> Int uses Network
+
+record Reply { status: Int, body: String }
+
+vow request(method: String, url: String, headers: String, body: String) -> Reply uses Network {
+    var out = ""
+    let status = http_into(method, url, headers, body, edit out)
+    Reply { status: status, body: out }
+}
+
+builtin vow make_dir_raw(path: String) -> Bool uses File
+/// Removes an empty folder, or a link to one.
+builtin vow remove_dir_raw(path: String) -> Bool uses File
+/// Renames a file, replacing `to` if it exists.
+builtin vow move_file(from: String, to: String) -> Bool uses File
+/// Size in bytes, or -1 if there is no such file.
+builtin vow file_size(path: String) -> Int uses File
+builtin vow list_dir_into(path: String, out: edit String) -> Bool uses File
+
+/// Makes a folder and the ones above it.
+vow make_dirs(path: String) uses File {
+    let p = path.replace_all("\\", "/")
+    for i in 3..p.len() { if p[i] == '/' { make_dir_raw(p.slice(0, i)) } }
+    make_dir_raw(p)
+}
+/// What is in a folder; names of folders end in `/`.
+vow list_dir(path: String) -> List<String> uses File {
+    var out = ""
+    if !list_dir_into(path, edit out) || out == "" { return [] }
+    out.slice(0, out.len() - 1).split("\n")
+}
+/// Removes a folder and what is in it. Links are removed, not followed.
+vow remove_dirs(path: String) uses File {
+    if remove_dir_raw(path) { return }
+    for f in list_dir(path) {
+        if f[f.len() - 1] == '/' { remove_dirs("{path}/{f.slice(0, f.len() - 1)}") } else { remove_file("{path}/{f}") }
+    }
+    remove_dir_raw(path)
+}
+/// The part of a path before its last `/`.
+vow folder_of(path: String) -> String {
+    var end = 0
+    for i in 0..path.len() { if path[i] == '/' || path[i] == '\\' { end = i } }
+    path.slice(0, end)
+}
+/// Writes a file completely or not at all.
+vow save_file(path: String, text: String) -> Result<Unit, String> uses File, Env {
+    make_dirs(folder_of(path))
+    let part = "{path}.{process_id()}.part"
+    write_file(part, text)?
+    if move_file(part, path) { return Ok(unit()) }
+    remove_file(part)
+    Err("cannot write {path}")
+}
+
+/// Encrypts text so that only this Windows user can read it back.
+builtin vow protect_into(text: String, out: edit String) -> Bool uses File
+builtin vow unprotect_into(text: String, out: edit String) -> Bool uses File
+
+builtin vow shell_open(target: String) -> Bool uses Process
+/// Opens a web page in the browser.
+vow open_page(url: String) -> Bool uses Process { url.starts_with("https://") && shell_open(url) }
+
+/// Starts a program without waiting for it; its output goes to the file `log`.
+/// Returns a handle for `exit_code`, or 0 if it could not start.
+builtin vow start_process(command: List<String>, folder: String, log: String) -> Int uses Process
+/// How the program ended, or -1 while it still runs.
+builtin vow exit_code(process: Int) -> Int uses Process
+
+/// ASCII capitals as small letters.
+vow lower(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() { out.push(if s[i] >= 'A' && s[i] <= 'Z' { s[i] + 32 } else { s[i] }) }
+    out
+}

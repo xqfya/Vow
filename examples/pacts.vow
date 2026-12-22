@@ -1,0 +1,57 @@
+// Pacts and closures.
+
+// A pact is a set of functions that a type promises to have.
+pact Shape {
+    vow area(shape: Self) -> Float
+    vow name(shape: Self) -> String
+    // This one has a default, so types may leave it out.
+    vow describe(shape: Self) -> String { "{shape.name()} with area {shape.area()}" }
+}
+
+record Circle { radius: Float }
+record Square { side: Float }
+
+Circle keeps Shape {
+    vow area(shape: Self) -> Float { 3.0 * shape.radius * shape.radius }
+    vow name(shape: Self) -> String { "circle" }
+}
+Square keeps Shape {
+    vow area(shape: Self) -> Float { shape.side * shape.side }
+    vow name(shape: Self) -> String { "square" }
+    vow describe(shape: Self) -> String { "a {shape.side} by {shape.side} square" }
+}
+
+// `Ordered` is what `<`, `max` and `sort` need.
+Square keeps Ordered {
+    vow compare(a: Self, b: Self) -> Int { a.side.compare(b.side) }
+}
+
+// Works for every type that keeps `Shape`, and is checked right here.
+vow total_area<T: Shape>(shapes: List<T>) -> Float {
+    shapes.fold(0.0, |sum, shape| sum + shape.area())
+}
+
+// The closure is returned, so it owns `n`.
+vow adder(n: Int) -> vow(Int) -> Int { |x| x + n }
+
+vow main() uses Console {
+    print(Circle { radius: 2.0 }.describe())
+    print(Square { side: 3.0 }.describe())
+
+    var squares = [Square { side: 3.0 }, Square { side: 1.0 }, Square { side: 2.0 }]
+    squares.sort()
+    print("{squares.map(|s| s.side)} total {total_area(squares)}")
+
+    let limit = 2
+    let xs = [1, 2, 3, 4]
+    print("{xs.filter(|x| x > limit)} {xs.map(adder(10))} {xs.any(|x| x == 3)}")
+
+    // `edit` marks a closure that changes variables around it.
+    var sum = 0
+    xs.each(edit |x| sum += x)
+    print("{sum}")
+
+    var words = ["pear", "fig", "banana"]
+    words.sort_by(|a, b| a.len() < b.len())
+    print("{words}")
+}

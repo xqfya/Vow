@@ -1,0 +1,24 @@
+vow escape(cr: Float, ci: Float) -> Int {
+    var x = 0.0
+    var y = 0.0
+    var n = 0
+    while n < 1000 && x * x + y * y <= 4.0 {
+        let t = x * x - y * y + cr
+        y = 2.0 * x * y + ci
+        x = t
+        n += 1
+    }
+    n
+}
+vow main() uses Console, Thread, Clock {
+    let size = 1000
+    var rows = filled(size, 0)
+    let start = now_ns()
+    for y, sum in parallel edit rows {
+        for x in 0..size { sum += escape(3.0 * x as Float / size as Float - 2.0, 2.0 * y as Float / size as Float - 1.0) }
+    }
+    let time = now_ns() - start
+    var total = 0
+    for r in rows { total += r }
+    print("{total} {time}")
+}

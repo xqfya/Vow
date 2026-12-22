@@ -1,0 +1,225 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vow",
+  "scopeName": "source.vow",
+  "patterns": [
+    {
+      "include": "#code"
+    }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#string"
+        },
+        {
+          "include": "#byte"
+        },
+        {
+          "include": "#declaration"
+        },
+        {
+          "include": "#effects"
+        },
+        {
+          "include": "#keyword"
+        },
+        {
+          "include": "#type"
+        },
+        {
+          "include": "#number"
+        },
+        {
+          "include": "#call"
+        },
+        {
+          "include": "#operator"
+        }
+      ]
+    },
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.vow",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.vow",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.vow",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.vow",
+          "match": "\\\\."
+        },
+        {
+          "name": "meta.embedded.interpolation.vow",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.begin.vow"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.end.vow"
+            }
+          },
+          "contentName": "source.vow",
+          "patterns": [
+            {
+              "include": "#braces"
+            },
+            {
+              "include": "#code"
+            }
+          ]
+        }
+      ]
+    },
+    "braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "#code"
+        }
+      ]
+    },
+    "byte": {
+      "name": "constant.character.vow",
+      "match": "'(\\\\.|[^'\\\\])'"
+    },
+    "declaration": {
+      "patterns": [
+        {
+          "match": "\\b(vow)\\s+([a-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.vow"
+            },
+            "2": {
+              "name": "entity.name.function.vow"
+            }
+          }
+        },
+        {
+          "match": "\\b(record|choice|pact)\\s+([A-Z]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.vow"
+            },
+            "2": {
+              "name": "entity.name.type.vow"
+            }
+          }
+        },
+        {
+          "match": "\\b(let|var|const)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.vow"
+            },
+            "2": {
+              "name": "variable.other.definition.vow"
+            }
+          }
+        }
+      ]
+    },
+    "effects": {
+      "match": "\\b(uses)\\s+([A-Z]\\w*(?:\\s*,\\s*(?:Console|File|Clock|Env|Process|Thread|Network|Window|Foreign)\\b)*)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.effect.vow"
+        },
+        "2": {
+          "name": "support.constant.effect.vow"
+        }
+      }
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "keyword.control.vow",
+          "match": "\\b(if|else|while|for|in|when|return|break|continue|spawn|parallel|import)\\b"
+        },
+        {
+          "name": "keyword.other.contract.vow",
+          "match": "\\b(expects|promises|uses|keeps)\\b"
+        },
+        {
+          "name": "storage.modifier.vow",
+          "match": "\\b(edit|take|extern|builtin)\\b"
+        },
+        {
+          "name": "keyword.declaration.vow",
+          "match": "\\b(vow|record|choice|pact|let|var|const)\\b"
+        },
+        {
+          "name": "keyword.operator.word.vow",
+          "match": "\\bas\\b%?"
+        },
+        {
+          "name": "constant.language.vow",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "variable.language.vow",
+          "match": "\\bresult\\b"
+        }
+      ]
+    },
+    "type": {
+      "patterns": [
+        {
+          "name": "support.type.vow",
+          "match": "\\b(Int|I64|I32|I16|I8|U64|U32|U16|U8|Float|Bool|String|Unit|Never|List|Box|Map|Option|Result|Task|Channel|Self)\\b"
+        },
+        {
+          "name": "constant.other.vow",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
+        },
+        {
+          "name": "entity.name.type.vow",
+          "match": "\\b[A-Z]\\w*\\b"
+        }
+      ]
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.vow",
+          "match": "\\b0x[0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.vow",
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9]+)?\\b"
+        }
+      ]
+    },
+    "call": {
+      "name": "entity.name.function.call.vow",
+      "match": "\\b[a-z_]\\w*(?=\\s*\\()"
+    },
+    "operator": {
+      "name": "keyword.operator.vow",
+      "match": "->|=>|\\.\\.|&&|\\|\\||[-+*]%|[-+*/%=!<>]=?|[&|^~?]"
+    }
+  }
+}
