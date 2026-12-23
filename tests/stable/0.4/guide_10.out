@@ -1,0 +1,3 @@
+Ok(42)
+Err("`twelve` is not a number")
+sorry: an age cannot be -1

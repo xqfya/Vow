@@ -1,29 +1,12 @@
 // The Vow compiler, written in Vow.
 
-import "codegen.vow"
+import "front.vow"
 import "llvm.vow"
+import "server.vow"
+import "packages.vow"
+import "../lib/secret.vow"
 
-const PRELUDE: String = embed("../lib/prelude.vow")
-const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n  vow emit-llvm <file.vow>      print the generated LLVM IR\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n  --encrypt        build a program that asks for a password before it runs\n  --llvm           compile through LLVM instead of C; needs LLVM's opt and llc\n\nwith --llvm or emit-llvm:\n  --cpu <name>     use everything this processor has; `native` is this computer\n  --fast-math      let sums of floats be reordered, so they can be vectorised\n  --target <name>  x86_64-w64-windows-gnu, x86_64-unknown-linux-gnu or\n                   aarch64-unknown-linux-gnu\n\nVow needs GCC or Clang. Set VOW_CC to choose one, and VOW_LLVM to choose the\nfolder that holds opt and llc."
-
-/// Library files the compiler itself builds from, for `--encrypt`.
-const OWN: String = "<vow>/"
-
-vow own_source(name: String) -> Option<String> {
-    when name {
-        "locked.vow" => Some(embed("../lib/locked.vow"))
-        "vault64.vow" => Some(embed("../lib/vault64.vow"))
-        "crypto.vow" => Some(embed("../lib/crypto.vow"))
-        "unicode.vow" => Some(embed("../lib/unicode.vow"))
-        "secret.vow" => Some(embed("../lib/secret.vow"))
-        "nfc.txt" => Some(embed("../lib/nfc.txt"))
-        _ => None
-    }
-}
-vow read_source(path: String) -> Option<String> uses File {
-    if path.starts_with(OWN) { return own_source(path.slice(OWN.len(), path.len())) }
-    when take read_file(path) { Ok(t) => Some(t), Err(_) => None }
-}
+const USAGE: String = "Vow 0.4.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow debug <file.vow> [args]   step through it with GDB\n\n  vow new <name>                start a project\n  vow add <address>[@version]   add a package, such as github.com/ann/shapes\n  vow remove <name>             take a package out\n  vow install                   get the packages in vow.json\n  vow update [name]             look for newer versions\n\n  vow lsp                       answer an editor's questions\n  vow emit-c <file.vow>         print the generated C\n  vow emit-llvm <file.vow>      print the generated LLVM IR\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n  --encrypt        build a program that asks for a password before it runs\n  --llvm           compile through LLVM instead of C; needs LLVM's opt and llc\n\nwith --llvm or emit-llvm:\n  --cpu <name>     use everything this processor has; `native` is this computer\n  --fast-math      let sums of floats be reordered, so they can be vectorised\n  --target <name>  x86_64-w64-windows-gnu, x86_64-unknown-linux-gnu or\n                   aarch64-unknown-linux-gnu\n\nVow needs GCC or Clang. Set VOW_CC to choose one, and VOW_LLVM to choose the\nfolder that holds opt and llc."
 
 vow fail(msg: String) -> Never uses Console, Env {
     eprint("error: {msg}")
@@ -56,193 +39,28 @@ vow report(srcs: List<Source>, d: Diag) uses Console {
     }
 }
 vow stop(srcs: List<Source>, errs: List<Diag>) -> Never uses Console, Env {
+    // Not about any place in a file.
+    if errs[0].span.file < 0 { fail(errs[0].msg) }
     for d in errs { report(srcs, d) }
     eprint("{errs.len()} error(s)")
     exit(1)
 }
 
-/// `path` relative to the folder of the file `from`, always with `/`.
-vow beside(from: String, path: String) -> String {
-    var dir = 0
-    for i in 0..from.len() { if from[i] == '/' || from[i] == '\\' { dir = i + 1 } }
-    var out: List<String> = []
-    for part in "{from.slice(0, dir)}{path}".replace_all("\\", "/").split("/") {
-        if part == "." { continue }
-        let up = part == ".." && out.len() > 0 && out[out.len() - 1] != ".." && out[out.len() - 1] != ""
-        if up { out.pop() } else { out.push(part.clone()) }
-    }
-    out.join("/")
-}
-
-/// Replaces `embed("path")` with that file's contents, as a string literal.
-vow embed_files(toks: List<Token>, path: String) -> Result<List<Token>, Diag> uses File {
-    var out: List<Token> = []
-    var i = 0
-    while i < toks.len() {
-        var name: Option<String> = None
-        if i + 3 < toks.len() && toks[i].tok == KIdent("embed") && toks[i + 1].tok == KP("(") && toks[i + 3].tok == KP(")") {
-            when toks[i + 2].tok {
-                KStr(parts) => name = lit_only(parts)
-                _ => {}
-            }
-        }
-        when name {
-            Some(n) => {
-                let f = beside(path, n)
-                let span = toks[i].span.to(toks[i + 3].span)
-                when read_source(f) {
-                    Some(data) => out.push(Token { tok: KStr([SLit(data)]), span: span, nl: toks[i].nl })
-                    None => return err(span, "cannot find {f}")
-                }
-                i += 4
-            }
-            None => {
-                out.push(toks[i].clone())
-                i += 1
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Loads a file and everything it imports, each file once.
-vow load(path: String, srcs: edit List<Source>, items: edit List<Item>) -> Result<Unit, Diag> uses Console, Env, File {
-    for s in srcs { if s.path == path { return Ok(unit()) } }
-    var text = when read_source(path) { Some(t) => t, None => fail("cannot read {path}") }
-    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text = text.slice(3, text.len()) }
-    let file = srcs.len()
-    srcs.push(new_source(path, text))
-    var rest = parse(embed_files(lex(text, file, 0, text.len())?, path)?)?
-    rest.reverse()
-    while true {
-        when rest.pop() {
-            Some(it) => {
-                when it {
-                    IImport(q, span) => {
-                        let f = beside(path, q)
-                        if !f.starts_with(OWN) && !file_exists(f) { return err(span, "cannot find {f}") }
-                        load(f, edit srcs, edit items)?
-                    }
-                    _ => {}
-                }
-                items.push(it)
-            }
-            None => break
-        }
-    }
-    Ok(unit())
-}
-
-vow before(a: Diag, b: Diag) -> Bool {
-    a.span.file < b.span.file || (a.span.file == b.span.file && a.span.start < b.span.start)
-}
-/// Sorts errors by position and drops repeats.
-vow tidy(errs: take List<Diag>) -> List<Diag> {
-    var xs = errs
-    for i in 1..xs.len() {
-        var j = i
-        while j > 0 && before(xs[j], xs[j - 1]) {
-            xs.swap(j, j - 1)
-            j -= 1
-        }
-    }
-    var out: List<Diag> = []
-    for d in xs {
-        let n = out.len()
-        if n == 0 || out[n - 1].span != d.span || out[n - 1].msg != d.msg { out.push(d.clone()) }
-    }
-    out
-}
-
-/// Checks a generic function as written, for any type it allows.
-vow check_general(p: Program, c: edit Checker, d: Int) -> Result<Unit, Diag> {
-    let targs = p.fns[d].generics.map(|g| prim("'{g}"))
-    let f = check_decl(p, edit c, 0, d, p.fns[d], targs)?
-    check_borrows(p, edit c, f)
-}
-vow check_instance(p: Program, c: edit Checker, i: Int) -> Result<TFn, Diag> {
-    let f = check_fn(p, edit c, i)?
-    check_borrows(p, edit c, f)?
-    Ok(f)
-}
-
 /// Gives C, or with `llvm`, LLVM IR and the C it needs.
-vow compile(given: String, need_main: Bool, llvm: Option<Target>, fast: Bool) -> Module uses Console, Env, File {
+vow compile(given: String, need_main: Bool, llvm: Option<Target>, fast: Bool, lines: Bool) -> Module uses Console, Env, File {
     let path = beside("", given)
-    var srcs = [new_source("<prelude>", PRELUDE)]
-    var items: List<Item> = []
-    let first = when lex(PRELUDE, 0, 0, PRELUDE.len()) { Ok(t) => parse(t), Err(d) => Err(d) }
-    when take first {
-        Ok(list) => items = list
-        Err(d) => stop(srcs, [d])
-    }
-    when load(path, edit srcs, edit items) {
-        Ok(_) => {}
-        Err(d) => stop(srcs, [d])
-    }
-    var errs: List<Diag> = []
-    let p = declare(items, edit errs)
-    if errs.len() > 0 { stop(srcs, errs) }
-    var c = new_checker()
-    let main = when roots(p, edit c) { Ok(m) => m, Err(d) => stop(srcs, [d]) }
-    c.general = true
-    var broken: List<Int> = []
-    for d in 0..p.fns.len() {
-        if p.fns[d].generics.len() == 0 || p.fns[d].kind == Builtin { continue }
-        when check_general(p, edit c, d) {
-            Ok(_) => {}
-            Err(e) => {
-                broken.push(d)
-                errs.push(e)
-            }
-        }
-    }
-    c.general = false
-    var fns: List<TFn> = []
-    var bad = 0
-    // Checking a function may request more generic instances.
-    while fns.len() + bad < c.insts.len() {
-        let i = fns.len() + bad
-        if broken.contains(c.insts[i].decl) {
-            bad += 1
-            continue
-        }
-        when check_instance(p, edit c, i) {
-            Ok(f) => fns.push(f)
-            Err(d) => {
-                bad += 1
-                let from = c.insts[i].span
-                if d.span.file == 0 && from.file != 0 {
-                    // Errors inside library generics are the caller's to fix.
-                    var names: List<String> = []
-                    for t in c.insts[i].targs { names.push(show(t)) }
-                    errs.push(Diag { span: from, msg: "`{p.fns[c.insts[i].decl].name}` cannot be used with {names.join(", ")}: {d.msg}", help: "" })
-                } else {
-                    errs.push(d)
-                }
-            }
-        }
-    }
-    if errs.len() > 0 { stop(srcs, tidy(errs)) }
-    when main {
-        Some(m) => {
-            let good = Ty { name: "Result", args: [prim("Unit"), prim("String")] }
-            if !fns[m].ret.is("Unit") && fns[m].ret != good {
-                stop(srcs, [Diag { span: p.fns[fns[m].decl].span, msg: "`main` has an unsupported return type", help: "return nothing, or `Result<Unit, String>`" }])
-            }
-        }
-        None => {
-            if need_main { fail("{path} has no `main` function\n  = help: add `vow main() uses Console \{ ... \}`") }
-        }
-    }
-    let x = Input { p: p, fns: fns, srcs: srcs }
+    var f = check_program(path, new_map(), false, -1)
+    if f.errs.len() > 0 { stop(f.x.srcs, f.errs) }
+    let main = f.main
+    if !is_some(main) && need_main { fail("{path} has no `main` function\n  = help: add `vow main() uses Console \{ ... \}`") }
+    let c = replace(edit f.c, new_checker())
     when llvm {
         Some(t) => {
-            let m = generate_llvm(x, c, main, t, fast)
+            let m = generate_llvm(f.x, c, main, t, fast)
             if m.problem != "" { fail(m.problem) }
             m
         }
-        None => Module { ir: "", support: generate(x, c, main), problem: "" }
+        None => Module { ir: "", support: generate(f.x, c, main, lines), problem: "" }
     }
 }
 
@@ -277,8 +95,8 @@ vow find_llvm() -> String uses Console, Env, File {
             dirs = env("PATH").unwrap_or("").split(if is_windows() { ";" } else { ":" })
             // Where `rustup component add llvm-tools` puts them.
             let home = env("RUSTUP_HOME").unwrap_or("{env(if is_windows() { "USERPROFILE" } else { "HOME" }).unwrap_or("")}/.rustup")
-            for host in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-                dirs.push("{home}/toolchains/stable-{host}/lib/rustlib/{host}/bin")
+            for chain in list_dir("{home}/toolchains") {
+                for host in list_dir("{home}/toolchains/{chain}lib/rustlib") { dirs.push("{home}/toolchains/{chain}lib/rustlib/{host}bin") }
             }
         }
     }
@@ -318,6 +136,7 @@ vow build(m: Module, out: String, o: Options) uses Console, Env, File, Process {
     }
     let cc = find_cc()
     var cmd = [cc.clone(), "-std=gnu11", "-w", "-pthread", "-fno-math-errno", "-ffp-contract=off", if o.debug { "-O0" } else { "-O2" }]
+    if o.debug { cmd.push("-g") }
     if o.track { cmd.push("-DVOW_TRACK") }
     if is_windows() {
         if !o.cross { cmd.push("-static") }
@@ -351,7 +170,7 @@ vow build(m: Module, out: String, o: Options) uses Console, Env, File, Process {
     remove_file(tmp)
     if m.ir != "" { remove_file(obj) }
     if code == -1 { fail("cannot run {cc}") }
-    if code != 0 { fail("the C compiler rejected Vow's output; this is a bug in Vow") }
+    if code != 0 { fail(if links(c).len() > 0 { "the C compiler could not build this; is a library it names above missing?" } else { "the C compiler rejected Vow's output; this is a bug in Vow" }) }
 }
 
 /// The libraries named by `extern "name" vow`.
@@ -372,7 +191,7 @@ vow build_locked(m: Module, out: String, o: Options) uses Console, Env, File, Pr
     let plain = "{out}.{process_id()}.plain{exe_suffix()}"
     let lock = "{out}.{process_id()}.lock{exe_suffix()}"
     build(m, plain, o)
-    build(compile("{OWN}locked.vow", true, None, false), lock, Options { debug: false, track: o.track, window: false, cpu: "", cross: false })
+    build(compile("{OWN}locked.vow", true, None, false, false), lock, Options { debug: false, track: o.track, window: false, cpu: "", cross: false })
     let code = run_command([lock.clone(), plain.clone(), out.clone()])
     remove_file(plain)
     remove_file(lock)
@@ -405,9 +224,54 @@ vow setting(list: edit List<String>, name: String) -> Option<String> uses Consol
 }
 
 
+/// Builds a program for a debugger and starts GDB on it.
+vow debug_program(m: Module, exe: String, o: Options, rest: List<String>) -> Int uses Console, Env, File, Process {
+    var gdb = env("VOW_GDB").unwrap_or("")
+    if gdb == "" {
+        var dirs = env("PATH").unwrap_or("").split(if is_windows() { ";" } else { ":" })
+        if is_windows() { for d in ["C:\\msys64\\ucrt64\\bin", "C:\\msys64\\mingw64\\bin"] { dirs.push(d.clone()) } }
+        for d in dirs { if gdb == "" && d != "" && file_exists("{d}/gdb{exe_suffix()}") { gdb = "{d}/gdb{exe_suffix()}" } }
+    }
+    if gdb == "" { fail("GDB was not found\n  = help: install it, or set VOW_GDB to its path") }
+    build(m, exe, o)
+    let script = "{exe}.py"
+    when write_file(script, embed("../src/debug.py")) { Ok(_) => {}, Err(e) => fail(e) }
+    print("break FILE.vow:LINE   stop there        run    start or restart\nnext / step           one line          print x    show a value\ncontinue              carry on          quit   leave\n")
+    var cmd = [gdb, "-q", "-ex", "set confirm off", "-ex", "set breakpoint pending on", "-ex", "skip -gfi <vow>", "-ex", "skip -gfi *.vow.c", "-x", script.clone(), "--args", exe.clone()]
+    for a in rest { cmd.push(a.clone()) }
+    let code = run_guarded(cmd)
+    remove_file(script)
+    remove_file(exe)
+    code
+}
+
+/// Commands that are about a project or an editor, not one file.
+vow other_command(list: List<String>) -> Bool uses Console, Env, File, Process {
+    let third = if list.len() > 2 { list[2].clone() } else { "" }
+    let r: Result<Unit, String> = when if list[0] == "--version" { "version" } else { list[0].clone() } {
+        "lsp" => {
+            serve()
+            Ok(unit())
+        }
+        "version" => {
+            print(USAGE.slice(0, USAGE.find(" (", 0).unwrap_or(0)))
+            Ok(unit())
+        }
+        "new" => if list.len() == 2 { new_project(list[1]) } else { Err("name the project: vow new <name>") }
+        "add" => if list.len() == 2 || list.len() == 3 { add_package(list[1], third) } else { Err("say which package: vow add github.com/ann/shapes") }
+        "remove" => if list.len() == 2 { remove_package(list[1]) } else { Err("say which package: vow remove <name>") }
+        "install" => install_packages("")
+        "update" => install_packages(if list.len() > 1 { list[1].clone() } else { "*" })
+        _ => return false
+    }
+    when r { Ok(_) => {}, Err(e) => fail(e) }
+    true
+}
+
 vow main() uses Console, Env, File, Process {
     var list = args()
-    let debug = flag(edit list, "--debug")
+    if list.len() > 0 && other_command(list) { return }
+    let debug = flag(edit list, "--debug") || (list.len() > 0 && list[0] == "debug")
     let track = flag(edit list, "--track-memory")
     let window = flag(edit list, "--window")
     let encrypt = flag(edit list, "--encrypt")
@@ -423,9 +287,15 @@ vow main() uses Console, Env, File, Process {
     if encrypt && list[0] != "build" { fail("`--encrypt` only works with `build`") }
     let through = use_llvm || list[0] == "emit-llvm"
     if !through && (fast || is_some(cpu) || is_some(target)) { fail("`--cpu`, `--fast-math` and `--target` need `--llvm`") }
-    let here = if is_windows() { "x86_64-w64-windows-gnu" } else { "x86_64-unknown-linux-gnu" }
+    let here = when platform() {
+        "windows-x86_64" => "x86_64-w64-windows-gnu"
+        "linux-x86_64" => "x86_64-unknown-linux-gnu"
+        "linux-aarch64" => "aarch64-unknown-linux-gnu"
+        _ => ""
+    }
+    if through && here == "" && !is_some(target) { fail("the LLVM backend does not know this kind of computer ({platform()}) yet\n  = help: leave out `--llvm`, or choose a system to build for with `--target`") }
     let triple = target.unwrap_or(here.clone())
-    let cross = triple != here
+    let cross = through && triple != here
     if cross && (list[0] == "run" || encrypt) { fail("a program for another system can only be built, not run or encrypted here") }
     let o = Options { debug: debug, track: track, window: window, cpu: cpu.unwrap_or(if triple.starts_with("x86_64") { "x86-64" } else { "generic" }), cross: cross }
     var to: Option<Target> = None
@@ -435,15 +305,15 @@ vow main() uses Console, Env, File, Process {
     }
     when list[0] {
         "check" => {
-            compile(file, false, None, false)
+            compile(file, false, None, false, false)
             print("ok")
         }
         "emit-c" => {
-            let m = compile(file, true, None, false)
+            let m = compile(file, true, None, false, debug)
             print(m.support)
         }
         "emit-llvm" => {
-            let m = compile(file, true, to, fast)
+            let m = compile(file, true, to, fast, debug)
             print(m.ir)
         }
         "build" => {
@@ -453,20 +323,27 @@ vow main() uses Console, Env, File, Process {
                 if list.len() < 4 { fail("`-o` needs a path") }
                 out = list[3].clone()
             }
-            let m = compile(file, true, to, fast)
+            let m = compile(file, true, to, fast, debug)
             if encrypt { build_locked(m, out, o) } else { build(m, out, o) }
             print("built {out}{if encrypt { " (encrypted)" } else { "" }}")
         }
         "run" => {
             let dir = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))
             let exe = "{dir}/vow-{process_id()}{exe_suffix()}"
-            build(compile(file, true, to, fast), exe, o)
+            build(compile(file, true, to, fast, debug), exe, o)
             var cmd = [exe.clone()]
             for i in 2..list.len() { cmd.push(list[i].clone()) }
             let code = run_command(cmd)
             remove_file(exe)
             if code == -1 { fail("cannot run the program") }
             exit(code)
+        }
+        "debug" => {
+            if through { fail("programs built through LLVM cannot be debugged yet") }
+            let dir = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))
+            var rest: List<String> = []
+            for i in 2..list.len() { rest.push(list[i].clone()) }
+            exit(debug_program(compile(file, true, None, false, true), "{dir}/vow-{process_id()}{exe_suffix()}", o, rest))
         }
         _ => {
             eprint(USAGE)

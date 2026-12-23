@@ -1,0 +1,21 @@
+vow main() uses Console {
+    for n in 1..6 {
+        if n % 2 == 0 {
+            print("{n} is even")
+        } else if n == 5 {
+            print("{n} is the last")
+        } else {
+            print("{n} is odd")
+        }
+    }
+
+    var left = 3
+    while left > 0 {
+        left -= 1
+        if left == 1 { continue }
+        print("{left} left")
+    }
+
+    let size = if left == 0 { "empty" } else { "full" }
+    print(size)
+}

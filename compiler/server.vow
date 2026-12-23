@@ -1,0 +1,709 @@
+// `vow lsp`: answers an editor's questions while someone types. It speaks the
+// Language Server Protocol, JSON over standard input and output.
+
+import "front.vow"
+import "../lib/json.vow"
+import "../lib/files.vow"
+
+/// A file the editor has open, and what the last check found out about it.
+record Doc {
+    path: String
+    uri: String
+    /// The text now.
+    text: String
+    /// The text that parsed last, and everything known about it.
+    known: String
+    srcs: List<Source>
+    notes: List<Note>
+    p: Program
+    /// Files that showed errors because of this one.
+    marked: List<String>
+}
+record Server { docs: List<Doc>, open: Map<String, String>, std: Bool, windows: Bool, done: Bool }
+
+// ---- places ----
+
+/// `file:///c%3A/x.vow` -> `c:/x.vow`. Library files are `vow:/json.vow`.
+vow uri_path(uri: String, windows: Bool) -> String {
+    if uri.starts_with("vow:/") {
+        let n = uri.slice(5, uri.len())
+        return if n == "prelude.vow" { "<prelude>" } else { "{OWN}{n}" }
+    }
+    let from = if uri.starts_with("file://") { 7 } else { 0 }
+    var out = ""
+    var i = from
+    while i < uri.len() {
+        let hex = if uri[i] == '%' && i + 2 < uri.len() { hex_value(uri[i + 1]) * 16 + hex_value(uri[i + 2]) } else { -1 }
+        out.push(if hex >= 0 && hex < 256 { hex as U8 } else { uri[i] })
+        i += if hex >= 0 { 3 } else { 1 }
+    }
+    beside("", if windows && out.starts_with("/") { out.slice(1, out.len()) } else { out })
+}
+vow hex_value(b: U8) -> Int {
+    if is_digit(b) { return (b - '0') as Int }
+    let l = b | 32
+    if l >= 'a' && l <= 'f' { (l - 'a') as Int + 10 } else { -10000 }
+}
+vow path_uri(path: String) -> String {
+    if path == "<prelude>" { return "vow:/prelude.vow" }
+    if path.starts_with(OWN) { return "vow:/{path.slice(OWN.len(), path.len())}" }
+    let digits = "0123456789ABCDEF"
+    var out = if path.starts_with("/") { "file://" } else { "file:///" }
+    for i in 0..path.len() {
+        let b = path[i]
+        if is_alpha(b) || is_digit(b) || b == '/' || b == '-' || b == '.' || b == '~' {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(digits[(b >> 4) as Int])
+            out.push(digits[(b & 15) as Int])
+        }
+    }
+    out
+}
+/// An offset from a line and a column, which the protocol counts in UTF-16.
+vow offset_at(text: String, line: Int, column: Int) -> Int {
+    var i = 0
+    for _k in 0..line {
+        while i < text.len() && text[i] != '\n' { i += 1 }
+        if i < text.len() { i += 1 }
+    }
+    var c = 0
+    while i < text.len() && text[i] != '\n' && c < column {
+        c += if text[i] >= 0xF0 { 2 } else { 1 }
+        i += 1
+        while i < text.len() && text[i] & 0xC0 == 0x80 { i += 1 }
+    }
+    i
+}
+vow place_json(s: Source, at: Int) -> Json {
+    let at = min(at, s.text.len())
+    // The last line that starts at or before it.
+    var low = 0
+    var high = s.lines.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if s.lines[mid] <= at { low = mid } else { high = mid }
+    }
+    var c = 0
+    for i in s.lines[low]..at {
+        if s.text[i] & 0xC0 != 0x80 { c += if s.text[i] >= 0xF0 { 2 } else { 1 } }
+    }
+    object([Member { name: "line", value: JNumber("{low}") }, Member { name: "character", value: JNumber("{c}") }])
+}
+vow range_json(s: Source, from: Int, to_: Int) -> Json {
+    object([Member { name: "start", value: place_json(s, from) }, Member { name: "end", value: place_json(s, max(from, to_)) }])
+}
+vow location(s: Source, from: Int, length: Int) -> Json {
+    object([field("uri", path_uri(s.path)), Member { name: "range", value: range_json(s, from, from + length) }])
+}
+
+vow in_word(b: U8) -> Bool { is_alpha(b) || is_digit(b) }
+vow word_start(text: String, at: Int) -> Int {
+    var i = at
+    while i > 0 && in_word(text[i - 1]) { i -= 1 }
+    i
+}
+vow word_end(text: String, at: Int) -> Int {
+    var i = at
+    while i < text.len() && in_word(text[i]) { i += 1 }
+    i
+}
+vow word_at(text: String, at: Int) -> String { text.slice(word_start(text, at), word_end(text, at)) }
+/// Where `word` first stands on its own at or after `from`, or -1.
+vow find_word(text: String, word: String, from: Int) -> Int {
+    var i = from
+    while i >= 0 && i < text.len() {
+        // Not in comments.
+        if text[i] == '/' && i + 1 < text.len() && text[i + 1] == '/' {
+            while i < text.len() && text[i] != '\n' { i += 1 }
+            continue
+        }
+        if !is_alpha(text[i]) {
+            i += 1
+            continue
+        }
+        let e = word_end(text, i)
+        if (i == 0 || !in_word(text[i - 1])) && e - i == word.len() && text.has_at(i, word) { return i }
+        i = e
+    }
+    -1
+}
+
+// ---- checking ----
+
+vow find_doc(s: Server, path: String) -> Int { s.docs.position(|d| d.path == path).unwrap_or(-1) }
+
+vow no_program() -> Program {
+    var errs: List<Diag> = []
+    let none: List<Item> = []
+    declare(none, edit errs)
+}
+vow write_message(j: Json) uses Console {
+    let body = show_json(j)
+    write_text("Content-Length: {body.len()}\r\n\r\n{body}")
+}
+vow notify(method: String, params: take Json) uses Console {
+    write_message(object([field("jsonrpc", "2.0"), field("method", method), Member { name: "params", value: params }]))
+}
+vow publish(uri: String, list: take List<Json>) uses Console {
+    notify("textDocument/publishDiagnostics", object([field("uri", uri), Member { name: "diagnostics", value: JList(list) }]))
+}
+vow problem(s: Source, d: Diag) -> Json {
+    object([
+        Member { name: "range", value: range_json(s, d.span.start, d.span.end) },
+        Member { name: "severity", value: JNumber("1") },
+        field("source", "vow"),
+        field("message", if d.help == "" { d.msg.clone() } else { "{d.msg}\nhelp: {d.help}" })
+    ])
+}
+/// Checks one open file and shows what is wrong with it.
+vow refresh(s: edit Server, at: Int) uses Console, File {
+    let path = s.docs[at].path.clone()
+    let f = check_program(path, s.open, true, -1)
+    var mine: List<Json> = []
+    var others: List<String> = []
+    var lists: List<List<Json>> = []
+    for d in f.errs {
+        if d.span.file < 0 { continue }
+        let src = f.x.srcs[d.span.file].clone()
+        if src.path == path {
+            mine.push(problem(src, d))
+        } else if find_doc(s, src.path) < 0 && !src.path.starts_with("<") {
+            when others.position(|o| o == src.path) {
+                Some(i) => lists[i].push(problem(src, d))
+                None => {
+                    others.push(src.path.clone())
+                    lists.push([problem(src, d)])
+                }
+            }
+        }
+    }
+    publish(s.docs[at].uri, mine)
+    for old in s.docs[at].marked { if !others.contains(old) && find_doc(s, old) < 0 { publish(path_uri(old), []) } }
+    for i, o in others { publish(path_uri(o), lists[i].clone()) }
+    s.docs[at].marked = others
+    if f.parsed {
+        s.docs[at].known = s.docs[at].text.clone()
+        s.docs[at].srcs = f.x.srcs.clone()
+        s.docs[at].notes = f.c.notes.clone()
+        s.docs[at].p = f.x.p.clone()
+    }
+}
+/// After a change to `path`: that file, then the open ones that import it.
+vow changed(s: edit Server, path: String) uses Console, File {
+    let me = find_doc(s, path)
+    if me >= 0 { refresh(edit s, me) }
+    for i in 0..s.docs.len() {
+        if i != me && s.docs[i].srcs.any(|f| f.path == path) { refresh(edit s, i) }
+    }
+}
+
+// ---- what a name means ----
+
+record Found { name: String, file: Int, at: Int, text: String }
+
+/// What the name at offset `at` of an open file means.
+vow meaning(d: Doc, at: Int) -> Option<Found> {
+    let word = word_at(d.text, at)
+    if word == "" || is_digit(word[0]) { return None }
+    let here = word_start(d.text, at)
+    let fresh_ = d.text == d.known
+    var best = -1
+    var far = 0
+    for i, n in d.notes {
+        if n.from.file != 1 || n.name != word { continue }
+        if fresh_ {
+            if n.from.start <= here && find_word(d.known, word, n.from.start) == here { best = i }
+        } else {
+            // It no longer parses, so the nearest use of that name will do.
+            let off = if n.from.start > here { n.from.start - here } else { here - n.from.start }
+            if best < 0 || off < far {
+                best = i
+                far = off
+            }
+        }
+    }
+    // Or this is where it is declared: a local, a field or a variant.
+    if best < 0 && fresh_ {
+        best = d.notes.position(|n| n.name == word && n.to.file == 1 && n.to.start <= here && find_word(d.known, word, n.to.start) == here).unwrap_or(-1)
+    }
+    if best >= 0 {
+        let n = d.notes[best].clone()
+        let t = find_word(d.srcs[n.to.file].text, word, n.to.start)
+        return Some(Found { name: word, file: n.to.file, at: max(t, 0), text: n.text.clone() })
+    }
+    declared(d, word, here)
+}
+/// A top-level name, wherever it stands.
+vow declared(d: Doc, word: String, here: Int) -> Option<Found> {
+    let p = d.p.clone()
+    var spans: List<Span> = []
+    var texts: List<String> = []
+    for f in p.fns {
+        if f.name != word { continue }
+        spans.push(f.span)
+        texts.push(describe(f))
+    }
+    for a in p.adts {
+        if a.name == word || (a.is_enum && a.variants.any(|v| v.name == word)) {
+            spans.push(a.span)
+            texts.push(describe_type(a))
+        }
+    }
+    for c in p.consts {
+        if c.name != word { continue }
+        spans.push(c.span)
+        texts.push("const {c.name}: {type_words(c.ty)}")
+    }
+    for c in p.pacts {
+        if c.name != word { continue }
+        spans.push(c.span)
+        texts.push("pact {c.name}")
+    }
+    var pick = -1
+    for i in 0..spans.len() {
+        let t = find_word(d.srcs[spans[i].file].text, word, spans[i].start)
+        // On its own declaration there is no doubt which one is meant.
+        if pick < 0 || (spans[i].file == 1 && t == here) { pick = i }
+    }
+    if pick < 0 { return None }
+    let at = find_word(d.srcs[spans[pick].file].text, word, spans[pick].start)
+    Some(Found { name: word.clone(), file: spans[pick].file, at: max(at, 0), text: texts[pick].clone() })
+}
+/// The `///` lines right above the declaration at `at`.
+vow words_above(text: String, at: Int) -> String {
+    var end = at
+    while end > 0 && text[end - 1] != '\n' { end -= 1 }
+    // A parameter does not take over what is said about its function.
+    for i in end..at { if !in_word(text[i]) && !is_space(text[i]) { return "" } }
+    var lines: List<String> = []
+    while end > 0 {
+        var start = end - 1
+        while start > 0 && text[start - 1] != '\n' { start -= 1 }
+        let l = text.slice(start, end - 1).trim()
+        if !l.starts_with("///") { break }
+        lines.push(l.slice(3, l.len()).trim())
+        end = start
+    }
+    lines.reverse()
+    lines.join("\n")
+}
+vow markdown(code: String, docs: String) -> Json {
+    object([field("kind", "markdown"), field("value", "```vow\n{code}\n```{if docs == "" { "" } else { "\n\n{docs}" }}")])
+}
+
+vow hover(d: Doc, at: Int) -> Json {
+    when meaning(d, at) {
+        Some(f) => {
+            let s = word_start(d.text, at)
+            let now = new_source(d.path, d.text)
+            object([
+                Member { name: "contents", value: markdown(f.text, words_above(d.srcs[f.file].text, f.at)) },
+                Member { name: "range", value: range_json(now, s, s + f.name.len()) }
+            ])
+        }
+        None => Null
+    }
+}
+vow definition(s: Server, d: Doc, at: Int) -> Json {
+    when meaning(d, at) {
+        Some(f) => if d.srcs[f.file].path.starts_with("<") && !s.std { Null } else { location(d.srcs[f.file], f.at, f.name.len()) }
+        None => Null
+    }
+}
+/// Every place in the program that means the same as the name at `at`.
+vow uses_of(d: Doc, at: Int, whole: Bool) -> List<Json> {
+    var out: List<Json> = []
+    when meaning(d, at) {
+        Some(f) => {
+            var seen: Map<Int, Bool> = new_map()
+            // Files are far shorter than this.
+            let wide = 1 << 40
+            for n in d.notes {
+                if n.name != f.name || n.to.file != f.file || (!whole && n.from.file != 1) { continue }
+                if find_word(d.srcs[n.to.file].text, f.name, n.to.start) != f.at { continue }
+                let u = find_word(d.srcs[n.from.file].text, f.name, n.from.start)
+                if u >= 0 { seen.insert(n.from.file * wide + u, true) }
+            }
+            if whole || f.file == 1 { seen.insert(f.file * wide + f.at, true) }
+            var all = seen.keys.clone()
+            all.sort()
+            for k in all { if !d.srcs[k / wide].path.starts_with("<") { out.push(location(d.srcs[k / wide], k % wide, f.name.len())) } }
+        }
+        None => {}
+    }
+    out
+}
+
+vow symbols(d: Doc) -> Json {
+    var out: List<Json> = []
+    if d.srcs.len() < 2 { return JList(out) }
+    let src = d.srcs[1].clone()
+    var names: List<String> = []
+    var kinds: List<Int> = []
+    var spans: List<Span> = []
+    for f in d.p.fns {
+        names.push(f.name.clone())
+        kinds.push(12)
+        spans.push(f.span)
+    }
+    for a in d.p.adts {
+        names.push(a.name.clone())
+        kinds.push(if a.is_enum { 10 } else { 23 })
+        spans.push(a.span)
+    }
+    for c in d.p.consts {
+        names.push(c.name.clone())
+        kinds.push(14)
+        spans.push(c.span)
+    }
+    for c in d.p.pacts {
+        names.push(c.name.clone())
+        kinds.push(11)
+        spans.push(c.span)
+    }
+    for i in 0..names.len() {
+        if spans[i].file != 1 { continue }
+        let at = find_word(src.text, names[i], spans[i].start)
+        if at < 0 { continue }
+        out.push(object([
+            field("name", names[i]),
+            Member { name: "kind", value: JNumber("{kinds[i]}") },
+            Member { name: "location", value: location(src, at, names[i].len()) }
+        ]))
+    }
+    JList(out)
+}
+
+// ---- completion ----
+
+/// Where the top-level item that holds `at` starts, and where the next begins.
+vow chunk(text: String, at: Int) -> Stretch {
+    var start = 0
+    var i = 0
+    while i < text.len() {
+        let top = is_alpha(text[i]) || text[i] == '/'
+        if top && i <= at { start = i }
+        if top && i > at { return Stretch { a: start, b: i } }
+        while i < text.len() && text[i] != '\n' { i += 1 }
+        i += 1
+    }
+    Stretch { a: start, b: text.len() }
+}
+record Stretch { a: Int, b: Int }
+
+/// The brackets that are still open at the end of `text[from..to_]`, closed.
+vow closers(text: String, from: Int, to_: Int) -> String {
+    var open: List<U8> = []
+    var i = from
+    while i < to_ {
+        let c = text[i]
+        if c == '"' {
+            i = skip_string(text, i, to_)
+            continue
+        }
+        if c == '\'' && i + 2 < to_ {
+            i += if text[i + 1] == '\\' { 4 } else { 3 }
+            continue
+        }
+        if c == '/' && i + 1 < to_ && text[i + 1] == '/' {
+            while i < to_ && text[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '(' { open.push(')') }
+        if c == '[' { open.push(']') }
+        if c == '\{' { open.push('\}') }
+        if c == ')' || c == ']' || c == '\}' { open.pop() }
+        i += 1
+    }
+    var out = ""
+    while true { when open.pop() { Some(c) => out.push(c), None => break } }
+    out
+}
+vow blank(text: String, from: Int, to_: Int) -> String {
+    var out = text.slice(0, from)
+    for i in from..to_ { out.push(if text[i] == '\n' { '\n' } else { ' ' }) }
+    out += text.slice(to_, text.len())
+    out
+}
+/// Checks the file as if it said `text`, repairing what is still being typed
+/// around `at` so that it parses.
+vow look(s: Server, path: String, text: String, at: Int) -> Front uses File {
+    var open = s.open.clone()
+    var now = text.clone()
+    var step = 0
+    for _try in 0..8 {
+        open.insert(path.clone(), now.clone())
+        let f = check_program(path, open, true, at)
+        if f.parsed || f.errs[0].span.file != 1 { return f }
+        // Something else in the file is broken: leave that out.
+        let bad = chunk(now, min(f.errs[0].span.start, now.len()))
+        let mine = chunk(now, at)
+        if bad.a != mine.a && bad.b > bad.a {
+            now = blank(now, bad.a, bad.b)
+            continue
+        }
+        step += 1
+        if step > 3 { return f }
+        // Keep what comes before the cursor and close what is open there.
+        let c = chunk(text, at)
+        let head = text.slice(0, at)
+        let tail = closers(text, c.a, at)
+        let extra = if step == 1 { "" } else if step == 2 { " \{\}" } else { " \{ _ => \{\} \}" }
+        now = "{head}{extra}{tail.split("\}").join("\n\}")}\n{text.slice(c.b, text.len())}"
+    }
+    open.insert(path.clone(), "")
+    check_program(path, open, false, -1)
+}
+
+vow item(name: String, kind: Int, detail: String, order: String) -> Json {
+    object([field("label", name), Member { name: "kind", value: JNumber("{kind}") }, field("detail", detail), field("sortText", "{order}{name}")])
+}
+/// The type in a declaration that a value of type `t` would need to fit.
+vow fits_first(f: FnDecl, t: Ty) -> Bool {
+    if f.params.len() == 0 { return false }
+    var m: Map<String, Ty> = new_map()
+    unify(f.params[0].ty, t, f.generics, edit m)
+}
+
+vow complete(s: Server, d: Doc, cursor: Int) -> Json uses File {
+    let text = d.text.clone()
+    let from = word_start(text, cursor)
+    let end = word_end(text, cursor)
+    var out: List<Json> = []
+    // import "std:..."
+    var line = cursor
+    while line > 0 && text[line - 1] != '\n' { line -= 1 }
+    if text.has_at(line, "import \"") {
+        for n in ["crypto", "ffi", "files", "json", "secret", "sha1", "system", "unicode", "vault64", "window", "zip"] {
+            let after = from > 0 && text[from - 1] == ':'
+            out.push(item(if after { n.clone() } else { "std:{n}" }, 9, "standard library", "1"))
+        }
+        return JList(out)
+    }
+    if from > 0 && text[from - 1] == '.' {
+        if from > 1 && text[from - 2] == '.' { return JList(out) }
+        var stop_ = from - 1
+        while stop_ > 0 && is_space(text[stop_ - 1]) { stop_ -= 1 }
+        // Leave out the dot and all that follows it up to the closing bracket.
+        var rest = end
+        if rest < text.len() && text[rest] == '(' {
+            var depth = 0
+            while rest < text.len() && text[rest] != '\n' {
+                if text[rest] == '(' { depth += 1 }
+                if text[rest] == ')' { depth -= 1 }
+                rest += 1
+                if depth == 0 { break }
+            }
+        }
+        let f = look(s, d.path, "{text.slice(0, stop_)}{text.slice(rest, text.len())}", stop_)
+        let t = when f.c.seen.ty { Some(t) => t.clone(), None => return JList(out) }
+        let p = f.x.p.clone()
+        when p.adt_ix.get(t.name) {
+            Some(a) => {
+                let adt = p.adts[a].clone()
+                if !adt.is_enum && adt.variants.len() > 0 {
+                    for v in adt.variants[0].fields { out.push(item(v.name, 5, "{v.name}: {type_words(v.ty)}", "0")) }
+                }
+            }
+            None => {}
+        }
+        var seen: Map<String, Bool> = new_map()
+        for g in p.fns {
+            if seen.contains(g.name) || !fits_first(g, t) { continue }
+            seen.insert(g.name.clone(), true)
+            // Ones made for this very type come before ones for any type.
+            let any_ = g.generics.contains(g.params[0].ty.name)
+            out.push(item(g.name, 2, describe(g), if any_ { "2" } else { "1" }))
+        }
+        return JList(out)
+    }
+    // A name of its own, so that there is an expression here to look at.
+    let name = if from == cursor { "vow_here_" } else { text.slice(from, cursor) }
+    let f = look(s, d.path, "{text.slice(0, from)}{name}{text.slice(end, text.len())}", from + name.len())
+    var seen: Map<String, Bool> = new_map()
+    for l in f.c.seen.scope {
+        if l.name == "" || l.name == "vow_here_" || seen.contains(l.name) { continue }
+        seen.insert(l.name.clone(), true)
+        out.push(item(l.name, 6, "{l.name}: {show(l.ty)}", "0"))
+    }
+    // While the file does not parse at all, what was known before is better.
+    let p = if f.parsed { f.x.p.clone() } else { d.p.clone() }
+    for g in p.fns {
+        if seen.contains(g.name) { continue }
+        seen.insert(g.name.clone(), true)
+        out.push(item(g.name, 3, describe(g), if g.span.file == 0 { "3" } else { "1" }))
+    }
+    for a in p.adts {
+        out.push(item(a.name, if a.is_enum { 13 } else { 22 }, describe_type(a), "2"))
+        if a.is_enum { for v in a.variants { out.push(item(v.name, 20, describe_type(a), "2")) } }
+    }
+    for c in p.consts { out.push(item(c.name, 21, "const {c.name}: {type_words(c.ty)}", "1")) }
+    for c in p.pacts { out.push(item(c.name, 8, "pact {c.name}", "2")) }
+    for w in ["Int", "Float", "Bool", "String", "List", "Array", "U8", "U16", "U32", "U64", "I8", "I16", "I32", "F32", "Task", "Channel", "Box"] {
+        if !p.adt_ix.contains(w) { out.push(item(w, 7, "built-in type", "2")) }
+    }
+    for w in RESERVED.trim().split(" ") { out.push(item(w, 14, "", "4")) }
+    JList(out)
+}
+
+/// The function being called around the cursor, and which argument this is.
+vow signature_help(d: Doc, cursor: Int) -> Json {
+    let text = d.text.clone()
+    var depth = 0
+    var commas = 0
+    var i = cursor
+    while i > 0 {
+        i -= 1
+        let c = text[i]
+        if c == ')' || c == ']' || c == '\}' { depth += 1 }
+        if c == '\{' && depth == 0 { return Null }
+        if c == '(' && depth == 0 { break }
+        if c == '(' || c == '[' || c == '\{' { depth -= 1 }
+        if depth < 0 { return Null }
+        if c == ',' && depth == 0 { commas += 1 }
+        if c == '\n' && cursor - i > 4000 { return Null }
+    }
+    if i == 0 || !in_word(text[i - 1]) { return Null }
+    let name = word_at(text, i - 1)
+    let start = word_start(text, i - 1)
+    let method = start > 0 && text[start - 1] == '.'
+    if start > 4 && text.slice(max(start - 4, 0), start) == "vow " { return Null }
+    var list: List<Json> = []
+    var pick = 0
+    let known = when meaning(d, start) { Some(f) => f.text.clone(), None => "" }
+    for g in d.p.fns {
+        if g.name != name { continue }
+        let label = describe(g)
+        if label == known { pick = list.len() }
+        let ps = g.params.map(|q| object([field("label", "{q.name}: {mode_text(q.mode)}{type_words(q.ty)}")]))
+        list.push(object([
+            field("label", label),
+            Member { name: "parameters", value: JList(ps) },
+            Member { name: "documentation", value: JString(words_above(d.srcs[g.span.file].text, g.span.start)) }
+        ]))
+    }
+    if list.len() == 0 { return Null }
+    object([
+        Member { name: "signatures", value: JList(list) },
+        Member { name: "activeSignature", value: JNumber("{pick}") },
+        Member { name: "activeParameter", value: JNumber("{commas + if method { 1 } else { 0 }}") }
+    ])
+}
+
+// ---- the conversation ----
+
+vow capabilities() -> Json {
+    let yes = |n: String| Member { name: n.clone(), value: JBool(true) }
+    let sync = object([yes("openClose"), Member { name: "change", value: JNumber("1") }, yes("save")])
+    let marks = |xs: List<String>| JList(xs.map(|x| JString(x.clone())))
+    let can = object([
+        Member { name: "textDocumentSync", value: sync },
+        yes("hoverProvider"), yes("definitionProvider"), yes("referencesProvider"),
+        yes("documentHighlightProvider"), yes("documentSymbolProvider"),
+        Member { name: "completionProvider", value: object([Member { name: "triggerCharacters", value: marks([".", ":"]) }]) },
+        Member { name: "signatureHelpProvider", value: object([Member { name: "triggerCharacters", value: marks(["(", ","]) }]) }
+    ])
+    object([Member { name: "capabilities", value: can }, Member { name: "serverInfo", value: object([field("name", "vow")]) }])
+}
+
+vow answer(s: edit Server, method: String, q: Json) -> Option<Json> uses Console, File {
+    if method == "initialize" {
+        s.std = q.at("initializationOptions").at("librarySources").truth()
+        return Some(capabilities())
+    }
+    if method == "shutdown" { return Some(Null) }
+    if method == "vow/source" {
+        let path = uri_path(q.text_at("uri"), s.windows)
+        let text = if path == "<prelude>" { PRELUDE } else if path.starts_with(OWN) { own_source(path.slice(OWN.len(), path.len())).unwrap_or("") } else { "" }
+        return Some(JString(text))
+    }
+    let known = ["hover", "definition", "references", "documentHighlight", "documentSymbol", "completion", "signatureHelp"]
+    if !method.starts_with("textDocument/") || !known.contains(method.slice(13, method.len())) { return None }
+    let i = find_doc(s, uri_path(q.at("textDocument").text_at("uri"), s.windows))
+    if i < 0 { return Some(Null) }
+    let d = s.docs[i].clone()
+    if method == "textDocument/documentSymbol" { return Some(symbols(d)) }
+    let at = offset_at(d.text, q.at("position").at("line").number(), q.at("position").at("character").number())
+    Some(when method {
+        "textDocument/hover" => hover(d, at)
+        "textDocument/definition" => definition(s, d, at)
+        "textDocument/references" => JList(uses_of(d, at, true))
+        "textDocument/documentHighlight" => JList(uses_of(d, at, false))
+        "textDocument/completion" => complete(s, d, at)
+        _ => signature_help(d, at)
+    })
+}
+
+vow heard(s: edit Server, method: String, q: Json) uses Console, File {
+    let doc = q.at("textDocument")
+    let uri = doc.text_at("uri")
+    let path = uri_path(uri, s.windows)
+    let i = find_doc(s, path)
+    when method {
+        "textDocument/didOpen" => {
+            let t = doc.text_at("text")
+            s.open.insert(path.clone(), t.clone())
+            if i < 0 {
+                s.docs.push(Doc { path: path.clone(), uri: uri, text: t, known: "", srcs: [], notes: [], p: no_program(), marked: [] })
+            } else { s.docs[i].text = t }
+            changed(edit s, path)
+        }
+        "textDocument/didChange" => {
+            if i < 0 { return }
+            for c in q.at("contentChanges").items() { s.docs[i].text = c.text_at("text") }
+            s.open.insert(path.clone(), s.docs[i].text.clone())
+            changed(edit s, path)
+        }
+        "textDocument/didSave" => { if i >= 0 { changed(edit s, path) } }
+        "textDocument/didClose" => {
+            if i < 0 { return }
+            let d = s.docs.remove(i)
+            publish(d.uri, [])
+            for o in d.marked { if find_doc(s, o) < 0 { publish(path_uri(o), []) } }
+            // Files that import it see what is on disk again.
+            var open: Map<String, String> = new_map()
+            for e in s.docs { open.insert(e.path.clone(), e.text.clone()) }
+            s.open = open
+        }
+        "exit" => s.done = true
+        _ => {}
+    }
+}
+
+/// Reads one message. None at the end of the input.
+vow read_message() -> Option<Json> uses Console {
+    var length = -1
+    while true {
+        var line = ""
+        while line.len() < 2 || !line.has_at(line.len() - 2, "\r\n") {
+            if line.len() > 1000 || !read_bytes_into(1, edit line) { return None }
+        }
+        if line.len() == 2 { break }
+        if line.starts_with("Content-Length: ") { length = parse_int(line.slice(16, line.len()).trim()).unwrap_or(-1) }
+    }
+    if length < 0 || length > 1 << 30 { return None }
+    var body = ""
+    if !read_bytes_into(length, edit body) { return None }
+    when take parse_json(body) { Ok(j) => Some(j), Err(_) => Some(Null) }
+}
+
+vow serve() uses Console, Env, File {
+    var s = Server { docs: [], open: new_map(), std: false, windows: is_windows(), done: false }
+    while !s.done {
+        let m = when read_message() { Some(m) => m, None => return }
+        let method = m.text_at("method")
+        if !m.has("id") {
+            heard(edit s, method, m.at("params"))
+            continue
+        }
+        // An answer to something we never asked.
+        if method == "" { continue }
+        let id = Member { name: "id", value: m.at("id") }
+        write_message(when take answer(edit s, method, m.at("params")) {
+            Some(r) => object([field("jsonrpc", "2.0"), id, Member { name: "result", value: r }])
+            None => object([field("jsonrpc", "2.0"), id, Member { name: "error", value: object([Member { name: "code", value: JNumber("-32601") }, field("message", "`{method}` is not supported")]) }])
+        })
+    }
+}

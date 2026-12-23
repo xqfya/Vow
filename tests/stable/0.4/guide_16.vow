@@ -1,0 +1,8 @@
+import "std:json"
+
+vow main() uses Console {
+    when parse_json("\{\"name\": \"Vow\", \"tags\": [1, 2]\}") {
+        Ok(data) => print("{data.text_at("name")} has {data.at("tags").items().len()} tags")
+        Err(why) => print(why)
+    }
+}

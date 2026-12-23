@@ -1,0 +1,16 @@
+vow main() uses Console {
+    var fruits = ["pear", "apple", "fig"]
+    fruits.push("kiwi")
+    print("{fruits.len()} fruits, the first is {fruits[0]}")
+    fruits.sort()
+    for i, fruit in fruits { print("{i}: {fruit}") }
+
+    var ages: Map<String, Int> = new_map()
+    ages.insert("Ada", 36)
+    ages.insert("Alan", 41)
+    print("{ages.get("Ada")} {ages.get("Bob")}")
+    print("{ages.contains("Alan")} {ages.len()}")
+
+    let empty: List<Int> = []
+    print("{empty}")
+}

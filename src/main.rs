@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
 const USAGE: &str = "\
-Vow 0.3.0 (stage 0 compiler, in Rust)
+Vow 0.4.0 (stage 0 compiler, in Rust)
 
   vow run <file.vow> [args]     build and run
   vow build <file.vow> [-o out] build an executable
@@ -28,11 +28,18 @@ Vow needs GCC or Clang. Set VOW_CC to choose one.";
 /// Library files the compiler itself builds from, for `--encrypt`.
 const OWN: &str = "<vow>/";
 const OWN_FILES: &[(&str, &str)] = &[
-    ("locked.vow", include_str!("../lib/locked.vow")),
-    ("vault64.vow", include_str!("../lib/vault64.vow")),
     ("crypto.vow", include_str!("../lib/crypto.vow")),
-    ("unicode.vow", include_str!("../lib/unicode.vow")),
+    ("ffi.vow", include_str!("../lib/ffi.vow")),
+    ("files.vow", include_str!("../lib/files.vow")),
+    ("json.vow", include_str!("../lib/json.vow")),
+    ("locked.vow", include_str!("../lib/locked.vow")),
     ("secret.vow", include_str!("../lib/secret.vow")),
+    ("sha1.vow", include_str!("../lib/sha1.vow")),
+    ("system.vow", include_str!("../lib/system.vow")),
+    ("unicode.vow", include_str!("../lib/unicode.vow")),
+    ("vault64.vow", include_str!("../lib/vault64.vow")),
+    ("window.vow", include_str!("../lib/window.vow")),
+    ("zip.vow", include_str!("../lib/zip.vow")),
     ("nfc.txt", include_str!("../lib/nfc.txt")),
 ];
 
@@ -102,6 +109,7 @@ fn embed(toks: Vec<Token>, path: &str) -> Result<Vec<Token>, Diag> {
             if let ("embed", [StrTok::Lit(p)]) = (w.as_str(), s.as_slice()) {
                 let p = beside(path, &String::from_utf8_lossy(p));
                 let span = span.to(*end);
+                stay_inside(path, &p, span)?;
                 let Some(data) = read_source(&p) else { return lexer::err(span, format!("cannot find {p}")) };
                 out.push(Token { tok: Tok::Str(vec![StrTok::Lit(data)]), span, nl: *nl });
                 i += 4;
@@ -112,6 +120,48 @@ fn embed(toks: Vec<Token>, path: &str) -> Result<Vec<Token>, Diag> {
         i += 1;
     }
     Ok(out)
+}
+
+/// A package may only read its own files, whoever builds it.
+fn stay_inside(from: &str, file: &str, span: Span) -> Result<(), Diag> {
+    let parts: Vec<&str> = from.split('/').collect();
+    let Some(i) = (1..parts.len().saturating_sub(1)).rev().find(|i| parts[i - 1] == "packages") else { return Ok(()) };
+    let home = parts[..=i].join("/") + "/";
+    if file.starts_with(&home) {
+        return Ok(());
+    }
+    lexer::err(span, "a package cannot use files outside its own folder")
+}
+
+/// Finds what `import "name"` in the file `from` means:
+///   std:json        a part of the standard library
+///   pkg:shapes      packages/shapes/shapes.vow, here or in a folder above
+///   pkg:shapes/x    another file of that package
+fn find_import(from: &str, name: &str, span: Span) -> Result<String, Diag> {
+    let file = if name.ends_with(".vow") { name.to_string() } else { format!("{name}.vow") };
+    if let Some(n) = name.strip_prefix("std:") {
+        let f = &file[4..];
+        if OWN_FILES.iter().any(|o| o.0 == f) {
+            return Ok(format!("{OWN}{f}"));
+        }
+        return lexer::err_help(span, format!("the standard library has no `{n}`"), "it has: crypto, ffi, files, json, secret, sha1, system, unicode, vault64, window, zip");
+    }
+    if let Some(n) = name.strip_prefix("pkg:") {
+        let rest = if name.contains('/') { file[4..].to_string() } else { format!("{n}/{}", &file[4..]) };
+        for up in 0..40 {
+            let f = beside(from, &format!("{}packages/{rest}", "../".repeat(up)));
+            if Path::new(&f).is_file() {
+                return Ok(f);
+            }
+        }
+        return lexer::err_help(span, format!("cannot find the package file `{rest}`"), "add the package first: vow add <address>");
+    }
+    let f = beside(from, name);
+    stay_inside(from, &f, span)?;
+    if !f.starts_with(OWN) && !Path::new(&f).is_file() {
+        return lexer::err(span, format!("cannot find {f}"));
+    }
+    Ok(f)
 }
 
 /// Loads a file and everything it imports, each file once.
@@ -126,10 +176,7 @@ fn load(path: &str, srcs: &mut Vec<Source>, items: &mut Vec<ast::Item>) -> Resul
     let toks = embed(lexer::lex(&text, file, 0, text.len())?, path)?;
     for it in parser::parse(&text, toks)? {
         if let ast::Item::Import(p, span) = &it {
-            let p = beside(path, p);
-            if !p.starts_with(OWN) && !Path::new(&p).is_file() {
-                return lexer::err(*span, format!("cannot find {p}"));
-            }
+            let p = find_import(path, p, *span)?;
             load(&p, srcs, items)?;
         }
         items.push(it);
@@ -315,11 +362,15 @@ fn main() {
 
 fn cli() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().cloned();
     let mut flag = |n: &str| {
         let end = args.iter().position(|a| a.ends_with(".vow")).unwrap_or(args.len());
         let i = args[..end].iter().position(|a| a == n);
         i.map(|i| args.remove(i)).is_some()
     };
+    if matches!(first.as_deref(), Some("lsp" | "new" | "add" | "remove" | "install" | "update" | "debug")) {
+        fail("that command is in the self-hosted compiler\n  = help: build that one first: vow build compiler/main.vow -o vow.exe");
+    }
     if flag("--llvm") || flag("emit-llvm") {
         fail("the LLVM backend is in the self-hosted compiler\n  = help: build that one first: vow build compiler/main.vow -o vow.exe");
     }

@@ -68,6 +68,9 @@ static int64_t secret_run(const Str *a, int64_t n) {
 #include <signal.h>
 #include <sys/stat.h>
 #include <termios.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 static bool secret_random(void *p, int64_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
     if (!f) return false;
@@ -92,7 +95,12 @@ static bool secret_ask(const Str *label, Str *out) {
 }
 static bool secret_path(Str *out) {
     char b[4096];
+#ifdef __APPLE__
+    uint32_t size = sizeof b;
+    ssize_t n = _NSGetExecutablePath(b, &size) ? 0 : (ssize_t)strlen(b);
+#else
     ssize_t n = readlink("/proc/self/exe", b, sizeof b);
+#endif
     if (n > 0) str_put(out, b, n);
     return n > 0;
 }

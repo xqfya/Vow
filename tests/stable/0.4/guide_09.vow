@@ -1,0 +1,14 @@
+vow find_long(words: List<String>, length: Int) -> Option<String> {
+    for w in words { if w.len() >= length { return Some(w.clone()) } }
+    None
+}
+
+vow main() uses Console {
+    let words = ["sun", "planet", "galaxy"]
+    when find_long(words, 5) {
+        Some(w) => print("found {w}")
+        None => print("nothing")
+    }
+    print(find_long(words, 9).unwrap_or("no such word"))
+    print("{parse_int("42")} {parse_int("forty")}")
+}

@@ -1174,9 +1174,8 @@ vow c_symbol(g: edit Ll, x: Input, f: TFn) -> String {
     if !LLVM_PRELUDE.contains(" @{name}(") { g.declare(name, "void", "...") }
     "@\"{name}\""
 }
-/// How C passes a record: its bits in one register, or "" for by address.
+/// How C on Windows passes a record: its bits in one register, or "" for by address.
 vow in_register(g: edit Ll, x: Input, t: Ty) -> String {
-    if !g.target.windows { g.problem = "`--llvm` can only pass a record such as `{show(t)}` to C by value on Windows; pass a pointer to it instead" }
     let n = g.room(x, t).size
     if n == 1 || n == 2 || n == 4 || n == 8 { "i{n * 8}" } else { "" }
 }
@@ -1186,8 +1185,41 @@ vow extended(t: Ty) -> String {
     if !t.is_int() || int_bits(t.name) >= 32 { return "" }
     if is_signed(t.name) { " signext" } else { " zeroext" }
 }
+/// Outside Windows, where in a record its floats are decides how C passes it.
+/// Calls with records go through a small C function that knows.
+vow needs_help(g: Ll, x: Input, types: List<Ty>, ret: Ty) -> Bool {
+    !g.target.windows && ((!is_nothing(ret) && !is_plain(x, ret)) || types.any(|t| !is_plain(x, t)))
+}
+vow call_through_c(g: edit Ll, x: Input, f: String, types: List<Ty>, fixed: Int, vals: List<String>, ret: Ty) -> String {
+    let name = "to_c{g.id()}"
+    let nothing = is_nothing(ret)
+    let out = if nothing { "null" } else { g.slot(x, ret) }
+    let kind = if nothing { "void" } else { c_type(x, edit g.cg, ret) }
+    var ps = ["void *r", "void *f"]
+    var named: List<String> = []
+    var given: List<String> = []
+    var args = ["ptr {out}", "ptr {f}"]
+    var sig = ["ptr", "ptr"]
+    for i, t in types {
+        let ct = c_type(x, edit g.cg, t)
+        ps.push("{ct} *a{i}")
+        given.push("*a{i}")
+        if i < fixed { named.push(ct) }
+        let m = g.slot(x, t)
+        g.put_at(x, t, vals[i], sure(m))
+        args.push("ptr {m}")
+        sig.push("ptr")
+    }
+    if types.len() > fixed || g.is_variadic(f) { named.push("...") }
+    let as_ = "(({kind} (*)({if named.len() == 0 { "void" } else { named.join(", ") }}))f)({given.join(", ")})"
+    g.c_part += "void {name}({ps.join(", ")}) \{ {if nothing { "" } else { "*({kind} *)r = " }}{as_}; \}\n"
+    g.declare(name, "void", sig.join(", "))
+    g.line("call void @\"{name}\"({args.join(", ")})")
+    if nothing { "0" } else if is_plain(x, ret) { g.load(ret, sure(out)) } else { out }
+}
 /// Calls C function `f`, of whose arguments the first `fixed` are named.
 vow call_c(g: edit Ll, x: Input, f: String, types: List<Ty>, fixed: Int, vals: List<String>, ret: Ty) -> String {
+    if g.needs_help(x, types, ret) { return g.call_through_c(x, f, types, fixed, vals, ret) }
     var args: List<String> = []
     var sig: List<String> = []
     var out = ""
@@ -1248,13 +1280,57 @@ vow call_c(g: edit Ll, x: Input, f: String, types: List<Ty>, fixed: Int, vals: L
 }
 vow is_variadic(g: edit Ll, f: String) -> Bool { g.declared.contains("...{f}") }
 
+/// The same with records, for systems where C must unpack them.
+vow callback_through_c(g: edit Ll, x: Input, id: Int, name: String) -> String {
+    let f = x.fns[id].clone()
+    let old = replace(edit g.b, new_body(f.ret))
+    let nothing = is_nothing(f.ret)
+    let kind = if nothing { "void" } else { c_type(x, edit g.cg, f.ret) }
+    let inner = "given_{f.cname}"
+    let whole = !nothing && !is_plain(x, f.ret)
+    var ps = ["ptr %out"]
+    var args = if whole { ["ptr %out"] } else { [] }
+    var c_ps: List<String> = []
+    var c_types = ["void *"]
+    var c_args = [if nothing { "0" } else { "&r" }]
+    for q in f.params {
+        let t = f.locals[q].ty.clone()
+        ps.push("ptr %p{q}")
+        if is_plain(x, t) {
+            let v = g.load(t, sure("%p{q}"))
+            args.push("{plain(t)} {v}")
+        } else { args.push("ptr %p{q}") }
+        c_ps.push("{c_type(x, edit g.cg, t)} a{q}")
+        c_types.push("void *")
+        c_args.push("&a{q}")
+    }
+    let call = "call {returned(x, f.ret)} {vow_name(x, id)}({args.join(", ")})"
+    if nothing || whole { g.line(call) } else {
+        let r = g.reg(call)
+        g.store(f.ret, r, sure("%out"))
+    }
+    g.line("ret void")
+    // C has to see this one, so it is not `internal`.
+    g.out += "define void @\"{inner}\"({ps.join(", ")}) #0 \{\nentry:\n{g.b.slots}{g.b.text}\}\n"
+    g.b = old
+    let c_name = "callback_{f.cname}"
+    g.c_part += "void {inner}({c_types.join(", ")});\n"
+    g.c_part += "{kind} {c_name}({if c_ps.len() == 0 { "void" } else { c_ps.join(", ") }}) \{ {if nothing { "" } else { "{kind} r; " }}{inner}({c_args.join(", ")});{if nothing { "" } else { " return r;" }} \}\n"
+    g.declare(c_name, "void", "...")
+    // Asked for again, it is found under this name.
+    g.declared.insert("{name}=", true)
+    "@\"{c_name}\""
+}
+
 /// A function C can call, which runs Vow function `id`.
 vow callback(g: edit Ll, x: Input, id: Int) -> String {
     let f = x.fns[id].clone()
     if x.p.fns[f.decl].kind == Extern { return g.c_symbol(x, f) }
     let name = "@\"callback.{f.cname}\""
+    if g.declared.contains("{name}=") { return "@\"callback_{f.cname}\"" }
     if g.declared.contains(name) { return name }
     g.declared.insert(name.clone(), true)
+    if g.needs_help(x, f.params.map(|q| f.locals[q].ty.clone()), f.ret) { return g.callback_through_c(x, id, name) }
     let old = replace(edit g.b, new_body(f.ret))
     var ps: List<String> = []
     var args: List<String> = []

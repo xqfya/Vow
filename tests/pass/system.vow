@@ -8,16 +8,22 @@ vow main() uses Console, File, Env, Network, Process, Clock {
     print("{list_dir(folder_of(dir))} {list_dir(dir)} {list_dir("{dir}/none")}")
     var locked = ""
     var open = ""
-    print("{protect_into("secret", edit locked)} {locked.contains("secret")} {unprotect_into(locked, edit open)} {open}")
+    // Only Windows has somewhere to keep the key.
+    let can = is_windows()
+    print("{protect_into("secret", edit locked) == can} {locked.contains("secret")} {unprotect_into(locked, edit open) == can} {open == if can { "secret" } else { "" }}")
     var bad = ""
     print("{unprotect_into("nonsense", edit bad)} {bad.len()}")
     // Nothing goes over plain HTTP, and a refused connection is not a crash.
     print("{request("GET", "http://example.com/", "", "").status} {request("GET", "http://127.0.0.1:1/", "", "").status} {request("GET", "nonsense", "", "").status}")
     let log = "{dir}/log"
     for name in ["cmd", "no-such-program"] {
-        let p = start_process(["where", name.clone()], dir, log)
-        while exit_code(p) == -1 { sleep(10) }
-        print("{exit_code(p)} {read_file(log).unwrap_text().contains("cmd.exe")}")
+        let p = start_process([if can { "where" } else { "ls" }, if can { name.clone() } else { "/usr/{name}".replace_all("/usr/cmd", "/bin/sh") }], dir, log)
+        var ended = -1
+        while ended == -1 {
+            sleep(10)
+            ended = exit_code(p)
+        }
+        print("{ended == 0} {read_file(log).unwrap_text().contains(if can { "cmd.exe" } else { "/bin/sh" }) == (ended == 0)}")
     }
     print("{start_process(["no-such-program"], dir, log)}")
     print("{now_unix() > 1700000000} {open_page("file:///c:/windows")}")

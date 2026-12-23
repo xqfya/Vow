@@ -1,0 +1,21 @@
+vow read_age(text: String) -> Result<Int, String> {
+    let age = when parse_int(text) {
+        Some(n) => n
+        None => return Err("`{text}` is not a number")
+    }
+    if age < 0 { return Err("an age cannot be {age}") }
+    Ok(age)
+}
+
+vow total(a: String, b: String) -> Result<Int, String> {
+    Ok(read_age(a)? + read_age(b)?)
+}
+
+vow main() uses Console {
+    print("{total("30", "12")}")
+    print("{total("30", "twelve")}")
+    when total("-1", "5") {
+        Ok(n) => print("together {n}")
+        Err(why) => print("sorry: {why}")
+    }
+}

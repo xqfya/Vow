@@ -1,0 +1,14 @@
+vow count(names: List<String>) -> Int { names.len() }
+
+vow add(names: edit List<String>, name: String) { names.push(name.clone()) }
+
+vow keep(names: take List<String>) -> String { names.join(" and ") }
+
+vow main() uses Console {
+    var names = ["Ada"]
+    add(edit names, "Grace")
+    print("{count(names)}")
+    let spare = names.clone()
+    print(keep(names))
+    print("{spare}")
+}

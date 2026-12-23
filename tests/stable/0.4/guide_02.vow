@@ -1,0 +1,8 @@
+vow main() uses Console {
+    let name = "Ada"
+    var score = 10
+    score += 5
+    let half = score as Float / 2.0
+    print("{name} has {score} points, half is {half}")
+    print("{name.len()} letters, {score > 12}")
+}

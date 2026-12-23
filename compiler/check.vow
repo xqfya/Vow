@@ -8,7 +8,26 @@ record Instance { decl: Int, targs: List<Ty>, span: Span }
 /// The two halves of a comparison or arithmetic operation.
 choice Pair { Two(TExpr, TExpr) }
 
+/// Something an editor may want to know: the word `name`, at or after `from`,
+/// means what is declared under that name at or after `to`.
+record Note { name: String, from: Span, to: Span, text: String }
+/// What is known at the place an editor asked about.
+record Seen { ty: Option<Ty>, scope: List<Local>, want: Option<Ty> }
+
+/// Where in checking we are, to carry on from there after an error.
+record Mark { scopes: Int, loops: Int, frames: Int, busy: Int, parallel_: Int, danger: Int, ret: Ty, ret_known: Bool }
+
 record Checker {
+    // For editors only. `watch` collects notes and carries on after an error in
+    // a statement, keeping the errors in `slips`.
+    watch: Bool
+    notes: List<Note>
+    slips: List<Diag>
+    /// Where each local is declared.
+    homes: Map<Int, Span>
+    /// An offset in the first file, or -1.
+    probe: Int
+    seen: Seen
     /// Index into `adts`, or -1 while the layout is being computed.
     info: Map<Ty, Int>
     adts: List<Adt>
@@ -62,6 +81,7 @@ record Instance2 { decl: Int, targs: List<Ty> }
 
 vow new_checker() -> Checker {
     Checker {
+        watch: false, notes: [], slips: [], homes: new_map(), probe: -1, seen: Seen { ty: None, scope: [], want: None },
         info: new_map(), adts: [], nest: 0, pending: [], insts: [], inst_ix: new_map(),
         locals: [], scopes: [], subst: new_map(), ret: prim("Unit"), effects: [], fname: "", loops: [], parallel_: 0, contract: false, danger: 0, busy: [],
         general: false, bounds: [], frames: [], loans: [], lending: Own, ret_known: true
@@ -69,6 +89,31 @@ vow new_checker() -> Checker {
 }
 
 // ---- types ----
+
+vow note(c: edit Checker, name: String, from: Span, to: Span, text: take String) {
+    if !c.watch || from.file == 0 { return }
+    c.notes.push(Note { name: name.clone(), from: from, to: to, text: text })
+}
+/// Remembers where a local is declared.
+vow settle_at(c: edit Checker, l: Int, at: Span) {
+    if !c.watch { return }
+    c.homes.insert(l, at)
+    let v = c.locals[l].clone()
+    c.note(v.name, at, at, "{v.name}: {show(v.ty)}")
+}
+/// A function's first line, as documentation shows it.
+vow describe(d: FnDecl) -> String {
+    let gens = d.generics.map(|g| {
+        let bs = d.bounds.filter(|b| b.param == g).map(|b| b.pact_.clone())
+        if bs.len() == 0 { g.clone() } else { "{g}: {bs.join(" + ")}" }
+    })
+    let ps = d.params.map(|q| "{q.name}: {mode_text(q.mode)}{type_words(q.ty)}")
+    let ret = when d.ret { Some(t) => " -> {type_words(t)}", None => "" }
+    let uses_ = if d.effects.len() == 0 { "" } else { " uses {d.effects.join(", ")}" }
+    let kind = if d.kind == Extern { "extern " } else if d.danger { "unsafe " } else { "" }
+    "{kind}vow {d.name}{if gens.len() == 0 { "" } else { "<{gens.join(", ")}>" }}({ps.join(", ")}{if d.variadic { ", ..." } else { "" }}){ret}{uses_}"
+}
+vow type_words(t: TypeExpr) -> String { type_text(t.name, t.args.map(type_words)) }
 
 vow resolve(p: Program, c: edit Checker, t: TypeExpr, map: Map<String, Ty>) -> Result<Ty, Diag> {
     when map.index_of(t.name) {
@@ -118,6 +163,7 @@ vow resolve(p: Program, c: edit Checker, t: TypeExpr, map: Map<String, Ty>) -> R
         return err_help(t.span, "`{t.name}` is a pact, not a type", "use a type parameter, for example: <T: {t.name}>")
     }
     let d = when p.adt_ix.get(t.name) { Some(d) => d, None => return unknown(t.span, "type", t.name, p.adt_ix.keys) }
+    if c.watch { c.note(t.name, t.span, p.adts[d].span, describe_type(p.adts[d])) }
     if p.adts[d].layout == LOpaque {
         return err_help(t.span, "only C knows what is inside `{t.name}`, so it needs a pointer", "use `Ptr<{t.name}>` or `MutPtr<{t.name}>`")
     }
@@ -374,6 +420,8 @@ vow check_decl(p: Program, c: edit Checker, i: Int, di: Int, d: FnDecl, targs: t
     c.loans = []
     c.lending = Own
     c.ret_known = true
+    c.homes = new_map()
+    c.slips = []
     c.locals = []
     c.scopes = [new_map()]
     c.loops = []
@@ -406,6 +454,7 @@ vow check_decl(p: Program, c: edit Checker, i: Int, di: Int, d: FnDecl, targs: t
         }
         let l = add_local(edit c, q.name, ty, false, kind)
         if q.mode == Mut && is_fn(q.ty.name) { c.loans.push(l) }
+        settle_at(edit c, l, q.span)
         params.push(l)
     }
     if d.kind == Extern && !ret.is("Unit") && !c_value(p, ret) { return not_c(p, ret, d.span) }
@@ -425,7 +474,9 @@ vow check_decl(p: Program, c: edit Checker, i: Int, di: Int, d: FnDecl, targs: t
     var body: Option<TExpr> = None
     when d.body {
         Some(b) => {
-            let e = check_block(p, edit c, b, Some(ret.clone()))?
+            let e = check_block(p, edit c, b, Some(ret.clone()))
+            if c.slips.len() > 0 { return Err(c.slips[0].clone()) }
+            let e = e?
             if e.ty != ret && !e.ty.is("Never") {
                 if e.ty.is("Unit") {
                     let end = Span { file: b.span.file, start: b.span.end - 1, end: b.span.end }
@@ -550,7 +601,34 @@ vow block_inner(p: Program, c: edit Checker, b: Block, want: Option<Ty>) -> Resu
                 _ => {}
             }
         }
-        out.push(check_stmt(p, edit c, b.stmts[i], edit never)?)
+        if !c.watch {
+            out.push(check_stmt(p, edit c, b.stmts[i], edit never)?)
+            continue
+        }
+        let m = Mark { scopes: c.scopes.len(), loops: c.loops.len(), frames: c.frames.len(), busy: c.busy.len(), parallel_: c.parallel_, danger: c.danger, ret: c.ret.clone(), ret_known: c.ret_known }
+        when check_stmt(p, edit c, b.stmts[i], edit never) {
+            Ok(s) => out.push(s)
+            Err(d) => {
+                c.slips.push(d)
+                while c.scopes.len() > m.scopes { c.scopes.pop() }
+                while c.loops.len() > m.loops { c.loops.pop() }
+                while c.frames.len() > m.frames { c.frames.pop() }
+                while c.busy.len() > m.busy { c.busy.pop() }
+                c.parallel_ = m.parallel_
+                c.danger = m.danger
+                c.ret = m.ret.clone()
+                c.ret_known = m.ret_known
+                never = false
+                when b.stmts[i].kind {
+                    // Later statements should still find it.
+                    StLet(name, mutable, _, _) => {
+                        let l = add_local(edit c, name, prim("Never"), mutable, Owned)
+                        settle_at(edit c, l, b.stmts[i].span)
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Ok(mk(TBlock(out, None), prim(if never { "Never" } else { "Unit" }), b.span))
 }
@@ -580,6 +658,7 @@ vow check_stmt(p: Program, c: edit Checker, s: Stmt, never: edit Bool) -> Result
             }
             if e.ty.is("Never") { return err(init.span, "this never produces a value") }
             let l = add_local(edit c, name, e.ty.clone(), mutable, Owned)
+            settle_at(edit c, l, s.span)
             Ok(TsLet(l, e))
         }
         StAssign(place, op, v) => {
@@ -607,6 +686,7 @@ vow check_stmt(p: Program, c: edit Checker, s: Stmt, never: edit Bool) -> Result
                     if !a.ty.is_int() { return err(a.span, "a range needs integers, found `{show(a.ty)}`") }
                     push_scope(edit c)
                     let l = add_local(edit c, n, a.ty.clone(), false, Owned)
+                    settle_at(edit c, l, after_word(s.span))
                     let r = loop_body(p, edit c, body, par, edit broke)
                     pop_scope(edit c)
                     Ok(TsRange(l, a, b, r?, par))
@@ -626,6 +706,8 @@ vow check_stmt(p: Program, c: edit Checker, s: Stmt, never: edit Bool) -> Result
             push_scope(edit c)
             let ix = if index == "" { -1 } else { add_local(edit c, index, prim("Int"), false, Owned) }
             let l = add_local(edit c, n, el, false, kind)
+            settle_at(edit c, l, after_word(s.span))
+            if ix >= 0 { settle_at(edit c, ix, after_word(s.span)) }
             let r = loop_body(p, edit c, body, par, edit broke)
             pop_scope(edit c)
             Ok(TsEach(ix, l, m, xs, r?, par))
@@ -637,6 +719,8 @@ vow check_stmt(p: Program, c: edit Checker, s: Stmt, never: edit Bool) -> Result
         }
     }
 }
+/// What follows `for`.
+vow after_word(s: Span) -> Span { Span { file: s.file, start: s.start + 3, end: s.end } }
 /// How a loop variable or pattern binding refers to its value.
 vow bind_kind(p: Program, c: edit Checker, m: Mode, ty: Ty) -> LocalKind {
     when m {
@@ -750,6 +834,10 @@ vow overloads(p: Program, name: String, t: Ty) -> List<Int> {
 /// Uses a local, noting which closures capture it.
 vow use_local(c: edit Checker, l: Int, span: Span) -> TExpr {
     for f in edit c.frames { if l < f.first && !f.caps.contains(l) { f.caps.push(l) } }
+    if c.watch {
+        let v = c.locals[l].clone()
+        when c.homes.get(l) { Some(at) => c.note(v.name, span, at, "{v.name}: {show(v.ty)}"), None => {} }
+    }
     mk(TLocal(l), c.locals[l].ty.clone(), span)
 }
 
@@ -770,6 +858,16 @@ vow make(p: Program, c: edit Checker, d: AdtDecl, idx: Int, vals: List<Arg>, ski
     when want {
         Some(w) => { if w.name == d.name { map = type_map(d.generics, w.args) } }
         None => {}
+    }
+    if c.watch {
+        c.note(d.variants[idx].name, span, d.span, describe_type(d))
+        // A record names its fields, each before its value.
+        var from = span.start + d.name.len()
+        for k in 0..ix.len() {
+            let f = d.variants[idx].fields[ix[k]].clone()
+            if !d.is_enum { c.note(f.name, Span { file: span.file, start: from, end: span.end }, inside(d), "{f.name}: {type_words(f.ty)}") }
+            from = vals[k + skip].expr.span.end
+        }
     }
     var out: List<TInit> = []
     for k in 0..ix.len() {
@@ -842,6 +940,7 @@ vow check_call(p: Program, c: edit Checker, name: String, all: List<Arg>, method
 }
 vow finish_call(p: Program, c: edit Checker, di: Int, d: FnDecl, all: List<Arg>, method: Bool, checked: take Option<TExpr>, want: Option<Ty>, span: Span) -> Result<TExpr, Diag> {
     var first = checked
+    if c.watch { c.note(d.name, if method { past(all[0].expr.span, span) } else { span }, d.span, describe(d)) }
     if d.danger { need_unsafe(c, "calling `{d.name}`", span)? }
     let count = if d.variadic { min(d.params.len(), all.len()) } else { all.len() }
     if d.params.len() != count {
@@ -1048,6 +1147,7 @@ vow check_closure(p: Program, c: edit Checker, e: Expr, hint: Option<Hint>, mode
         names.insert(q.name.clone(), l)
         if m == Mut && is_fn(ty.name) { c.loans.push(l) }
         c.locals.push(Local { name: q.name.clone(), ty: ty.clone(), mutable: false, kind: kind })
+        if span != q.span { settle_at(edit c, l, q.span) }
         params.push(l)
         ms.push(m)
         tys.push(ty)
@@ -1186,6 +1286,7 @@ vow check_name(p: Program, c: edit Checker, e: Expr, n: String, want: Option<Ty>
                 c.frames = frames
                 c.busy.pop()
                 e.span = span
+                if c.watch { c.note(n, span, p.consts[k].span, "const {n}: {show(e.ty)}") }
                 return Ok(e)
             }
         }
@@ -1243,6 +1344,7 @@ vow check_field(p: Program, c: edit Checker, x: Expr, f: String, span: Span) -> 
     for i in 0..c.adts[a].variants[0].fields.len() {
         if c.adts[a].variants[0].fields[i].name == f {
             let ty = c.adts[a].variants[0].fields[i].ty.clone()
+            if c.watch { c.note(f, past(x.span, span), inside(p.adts[p.adt_ix.get(n).unwrap_or(0)]), "{f}: {show(ty)}") }
             return Ok(mk(TField(box(v), i), ty, span))
         }
         names.push(c.adts[a].variants[0].fields[i].name.clone())
@@ -1269,7 +1371,53 @@ vow check_struct(p: Program, c: edit Checker, n: String, names: List<String>, va
     make(p, edit c, p.adts[di], 0, vals, 0, ix, want, span)
 }
 
+vow glance(p: Program, c: edit Checker, e: Expr) { when check(p, edit c, e, None) { Ok(_) => {}, Err(_) => {} } }
+/// The part of `all` after `first`.
+vow past(first: Span, all: Span) -> Span { Span { file: all.file, start: first.end, end: all.end } }
+/// Where the fields of a record are.
+vow inside(d: AdtDecl) -> Span { Span { file: d.span.file, start: d.span.start + d.name.len(), end: d.span.end } }
+vow describe_type(d: AdtDecl) -> String {
+    let name = "{d.name}{if d.generics.len() == 0 { "" } else { "<{d.generics.join(", ")}>" }}"
+    let parts = d.variants.map(|v| {
+        let fs = v.fields.map(|f| if d.is_enum { type_words(f.ty) } else { "{f.name}: {type_words(f.ty)}" })
+        if !d.is_enum { fs.join(", ") } else if fs.len() == 0 { v.name.clone() } else { "{v.name}({fs.join(", ")})" }
+    })
+    "{if d.is_enum { "choice" } else { "record" }} {name} \{ {parts.join(", ")} \}"
+}
+
 vow check(p: Program, c: edit Checker, e: Expr, want: Option<Ty>) -> Result<TExpr, Diag> {
+    if c.probe < 0 || e.span.file != 1 || c.probe < e.span.start || c.probe > e.span.end { return check_expr(p, edit c, e, want) }
+    // The innermost expression has the last word on what is in scope.
+    var scope: List<Local> = []
+    var i = c.scopes.len()
+    while i > 0 {
+        i -= 1
+        for l in c.scopes[i].values { scope.push(c.locals[l].clone()) }
+    }
+    c.seen.scope = scope
+    c.seen.want = want.clone()
+    let r = check_expr(p, edit c, e, want)
+    // The first one to end here is the one right before the dot.
+    if e.span.end == c.probe && !is_some(c.seen.ty) {
+        when r { Ok(t) => c.seen.ty = Some(t.ty.clone()), Err(_) => {} }
+    }
+    // A call that is still missing something: look at what is there already.
+    if !is_some(c.seen.ty) {
+        when r {
+            Ok(_) => {}
+            Err(_) => {
+                when e.kind {
+                    ECall(_, list) => { for a in list { glance(p, edit c, a.expr) } }
+                    EMethod(_, list) => { for a in list { glance(p, edit c, a.expr) } }
+                    EStruct(_, _, list) => { for a in list { glance(p, edit c, a.expr) } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    r
+}
+vow check_expr(p: Program, c: edit Checker, e: Expr, want: Option<Ty>) -> Result<TExpr, Diag> {
     let span = e.span
     let lending = replace(edit c.lending, Own)
     when e.kind {
@@ -1567,7 +1715,9 @@ vow check_pat(p: Program, c: edit Checker, q: Pat, ty: Ty, mode: Mode) -> Result
         PBind(n) => {
             if c.scopes[c.scopes.len() - 1].contains(n) { return err(q.span, "`{n}` is bound twice in this pattern") }
             let kind = bind_kind(p, edit c, mode, ty)
-            Ok(TpBind(add_local(edit c, n, ty.clone(), false, kind)))
+            let l = add_local(edit c, n, ty.clone(), false, kind)
+            settle_at(edit c, l, q.span)
+            Ok(TpBind(l))
         }
         PInt(v) => {
             if !fits(v, ty.name) { return err(q.span, "{show_num(v)} does not fit in `{ty.name}`") }
@@ -1586,6 +1736,7 @@ vow check_pat(p: Program, c: edit Checker, q: Pat, ty: Ty, mode: Mode) -> Result
             if at < 0 { return unknown(q.span, "`{ty.name}` variant", n, names) }
             let k = c.adts[a].variants[at].fields.len()
             if k != sub.len() { return err(q.span, "`{n}` holds {k} value(s), but the pattern has {sub.len()}") }
+            if c.watch { c.note(n, q.span, p.adts[p.adt_ix.get(ty.name).unwrap_or(0)].span, describe_type(p.adts[p.adt_ix.get(ty.name).unwrap_or(0)])) }
             var out: List<TPat> = []
             for i in 0..k {
                 let t = c.adts[a].variants[at].fields[i].ty.clone()

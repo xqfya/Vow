@@ -1,8 +1,6 @@
 /* Networking, processes and windows. Only programs that use them get this. */
 #define VOW_SYSTEM
-#ifndef _WIN32
-#error "networking and windows only work on Windows for now"
-#endif
+#ifdef _WIN32
 #undef _WIN32_WINNT
 #undef WINVER
 #define _WIN32_WINNT 0x0A00
@@ -81,50 +79,6 @@ static int64_t sys_http(const Str *method, const Str *url, const Str *headers, c
 }
 
 /* ---- files ---- */
-static bool sys_make_dir(const Str *p) {
-    wchar_t *w = sys_wide(p);
-    bool ok = CreateDirectoryW(w, 0) || GetLastError() == ERROR_ALREADY_EXISTS;
-    free(w);
-    return ok;
-}
-static bool sys_remove_dir(const Str *p) {
-    wchar_t *w = sys_wide(p);
-    bool ok = RemoveDirectoryW(w);
-    free(w);
-    return ok;
-}
-static bool sys_move(const Str *a, const Str *b) {
-    wchar_t *x = sys_wide(a), *y = sys_wide(b);
-    bool ok = MoveFileExW(x, y, MOVEFILE_REPLACE_EXISTING);
-    free(x); free(y);
-    return ok;
-}
-static int64_t sys_size(const Str *p) {
-    wchar_t *w = sys_wide(p);
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    bool ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
-    free(w);
-    return ok ? (int64_t)d.nFileSizeHigh << 32 | d.nFileSizeLow : -1;
-}
-/* Names in a folder, one per line; folders end in a slash. */
-static bool sys_list(const Str *p, Str *out) {
-    Str q = {0};
-    str_put(&q, p->ptr, p->len); str_put(&q, "/*", 2);
-    wchar_t *w = sys_wide(&q);
-    str_drop(&q);
-    WIN32_FIND_DATAW d;
-    HANDLE h = FindFirstFileW(w, &d);
-    free(w);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    do {
-        if (!wcscmp(d.cFileName, L".") || !wcscmp(d.cFileName, L"..")) continue;
-        sys_put_wide(out, d.cFileName, wcslen(d.cFileName));
-        if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) str_put(out, "/", 1);
-        str_put(out, "\n", 1);
-    } while (FindNextFileW(h, &d));
-    FindClose(h);
-    return true;
-}
 /* Encrypts for this Windows user, or undoes it. */
 static bool sys_protect(const Str *in, Str *out, bool lock) {
     DATA_BLOB a = { (DWORD)in->len, in->ptr }, b = {0};
@@ -423,3 +377,130 @@ static bool sys_paste(Str *out) {
     CloseClipboard();
     return t != 0;
 }
+#else
+#include <signal.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+/* Starts a program in `dir`, or here if that is "". `in` and `out` become its
+   input and output, unless they are -1. */
+static int64_t sys_spawn(char **v, const char *dir, int in, int out, int err) {
+    int gone[2];
+    if (pipe(gone)) return 0;
+    fcntl(gone[1], F_SETFD, FD_CLOEXEC);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        if (in >= 0) dup2(in, 0);
+        if (out >= 0) dup2(out, 1);
+        if (err >= 0) dup2(err, 2);
+        if (*dir && chdir(dir)) _exit(127);
+        execvp(v[0], v);
+        (void)!write(gone[1], "x", 1);
+        _exit(127);
+    }
+    close(gone[1]);
+    char c;
+    bool bad = p < 0 || read(gone[0], &c, 1) == 1;
+    close(gone[0]);
+    if (bad && p > 0) waitpid(p, 0, 0);
+    return bad ? 0 : p;
+}
+static void sys_quoted(FILE *f, const char *name, const uint8_t *s, int64_t n) {
+    fprintf(f, "%s = \"", name);
+    for (int64_t i = 0; i < n; i++) {
+        if (s[i] == '"' || s[i] == '\\') fputc('\\', f);
+        if (s[i] == '\n') fputs("\\n", f);
+        else if (s[i] == '\r') fputs("\\r", f);
+        else fputc(s[i], f);
+    }
+    fputs("\"\n", f);
+}
+/* Runs curl. What to ask goes through its input, not its arguments, which every
+   user of this computer can read. */
+static int64_t sys_http(const Str *method, const Str *url, const Str *headers, const Str *body, Str *out) {
+    bool local = url->len > 17 && !memcmp(url->ptr, "http://127.0.0.1:", 17);
+    if (!local && (url->len < 8 || memcmp(url->ptr, "https://", 8))) return 0;
+    if (memchr(url->ptr, 0, url->len) || (body->len && memchr(body->ptr, 0, body->len))) return 0;
+    FILE *ask = tmpfile(), *got = tmpfile();
+    if (!ask || !got) { if (ask) fclose(ask); if (got) fclose(got); return 0; }
+    sys_quoted(ask, "request", method->ptr, method->len);
+    sys_quoted(ask, "url", url->ptr, url->len);
+    for (int64_t i = 0; i < headers->len;) {
+        int64_t e = i;
+        while (e < headers->len && headers->ptr[e] != '\r' && headers->ptr[e] != '\n') e++;
+        if (e > i) sys_quoted(ask, "header", headers->ptr + i, e - i);
+        i = e + 1;
+    }
+    if (body->len) sys_quoted(ask, "data-raw", body->ptr, body->len);
+    fflush(ask); rewind(ask);
+    char *v[] = { "curl", "-q", "-s", "-L", "--max-redirs", "10", "--proto-redir", "=https", "--connect-timeout", "30", "--globoff", "-w", "\n%{http_code}", "-K", "-", 0 };
+    int64_t p = sys_spawn(v, "", fileno(ask), fileno(got), -1);
+    int how = 1;
+    if (p) waitpid(p, &how, 0);
+    fclose(ask);
+    int64_t status = 0;
+    if (!how) {
+        fseek(got, 0, SEEK_END);
+        long n = ftell(got);
+        char code[4] = {0};
+        if (n >= 4 && !fseek(got, n - 3, SEEK_SET) && fread(code, 1, 3, got) == 3) status = atoi(code);
+        rewind(got);
+        char b[4096];
+        for (n -= 4; status && n > 0;) {
+            size_t k = fread(b, 1, n < 4096 ? n : 4096, got);
+            if (!k) { status = 0; break; }
+            str_put(out, b, k);
+            n -= k;
+        }
+    }
+    fclose(got);
+    return status;
+}
+static bool sys_protect(const Str *in, Str *out, bool lock) { (void)in; (void)out; (void)lock; return false; }
+static int64_t sys_start(const Str *a, int64_t n, const Str *dir, const Str *log) {
+    char **v = calloc(n + 1, sizeof *v), *d = c_text(dir), *l = c_text(log);
+    if (!v) vow_panic("allocator", "out of memory");
+    for (int64_t i = 0; i < n; i++) v[i] = c_text(a + i);
+    int f = log->len ? open(l, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+    int64_t p = n && (f >= 0 || !log->len) ? sys_spawn(v, d, -1, f, f) : 0;
+    if (f >= 0) close(f);
+    for (int64_t i = 0; i < n; i++) free(v[i]);
+    free(v); free(d); free(l);
+    return p;
+}
+static int64_t sys_exit_code(int64_t p) {
+    int how;
+    pid_t r = p > 0 ? waitpid(p, &how, WNOHANG) : -1;
+    if (!r) return -1;
+    if (r < 0) return 1;
+    return WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);
+}
+static bool sys_open(const Str *s) {
+    char *t = c_text(s);
+#ifdef __APPLE__
+    char *v[] = { "open", t, 0 };
+#else
+    char *v[] = { "xdg-open", t, 0 };
+#endif
+    int64_t p = sys_spawn(v, "", -1, -1, -1);
+    free(t);
+    return p != 0;
+}
+static int64_t sys_none(void) { vow_panic("lib/window.vow", "windows only work on Windows for now"); }
+#define sys_window(...) sys_none()
+#define sys_poll(...) sys_none()
+#define sys_frame(...) sys_none()
+#define sys_show(...) sys_none()
+#define sys_rect(...) sys_none()
+#define sys_line(...) sys_none()
+#define sys_clip(...) sys_none()
+#define sys_text(...) sys_none()
+#define sys_image(...) sys_none()
+#define sys_icon(...) sys_none()
+#define sys_fade(...) sys_none()
+#define sys_picture(...) sys_none()
+#define sys_copy(...) sys_none()
+#define sys_paste(...) sys_none()
+#endif

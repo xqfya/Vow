@@ -1,0 +1,3 @@
+vow main() uses Console {
+    print("Hello from hello!")
+}

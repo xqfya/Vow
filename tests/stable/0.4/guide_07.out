@@ -1,0 +1,2 @@
+Robin: 5, alive: true
+Player { name: "Robin", health: 0 }, alive: false

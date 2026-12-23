@@ -1,0 +1,22 @@
+vow count_primes(from: Int, to: Int) -> Int {
+    var found = 0
+    for n in from..to {
+        var prime = n > 1
+        for d in 2..n {
+            if d * d > n { break }
+            if n % d == 0 { prime = false }
+        }
+        if prime { found += 1 }
+    }
+    found
+}
+
+vow main() uses Console, Thread {
+    let first = spawn count_primes(0, 10000)
+    let second = count_primes(10000, 20000)
+    print("{first.wait() + second}")
+
+    var squares = [1, 2, 3, 4]
+    for x in parallel edit squares { x *= x }
+    print("{squares}")
+}

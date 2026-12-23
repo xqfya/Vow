@@ -1,0 +1,24 @@
+pact Speaks {
+    vow name(it: Self) -> String
+    vow greet(it: Self) -> String { "{it.name()} says hello" }
+}
+
+record Dog { owner: String }
+record Robot { number: Int }
+
+Dog keeps Speaks {
+    vow name(it: Self) -> String { "{it.owner}'s dog" }
+}
+Robot keeps Speaks {
+    vow name(it: Self) -> String { "Robot {it.number}" }
+    vow greet(it: Self) -> String { "BEEP {it.number}" }
+}
+
+vow greet_all<T: Speaks>(all: List<T>) uses Console {
+    for one in all { print(one.greet()) }
+}
+
+vow main() uses Console {
+    greet_all([Dog { owner: "Ada" }, Dog { owner: "Alan" }])
+    greet_all([Robot { number: 7 }])
+}
