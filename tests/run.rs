@@ -140,3 +140,25 @@ fn encrypted() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Loads a real library; see util/native.c.
+#[test]
+fn libraries() {
+    let dir = std::env::temp_dir().join(format!("vow-native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dll = dir.join(if cfg!(windows) { "native é.dll" } else { "native é.so" });
+    let plain = dir.join("native.tmp");
+    let cc = std::env::var("VOW_CC").unwrap_or("gcc".into());
+    assert!(Command::new(cc).args(["-shared", "-O1", "-fPIC", "tests/pass/util/native.c", "-o"]).arg(&plain).status().unwrap().success());
+    std::fs::rename(&plain, &dll).unwrap();
+    let o = vow(&["--track-memory", "run", "tests/pass/util/native.vow", dll.to_str().unwrap(), "tests/run.rs"], "");
+    let (out, err) = (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string());
+    assert!(o.status.success(), "{out}\n{err}");
+    let want = std::fs::read_to_string("tests/pass/util/native.out").unwrap().replace("\r\n", "\n");
+    if cfg!(windows) {
+        assert_eq!(out, want);
+        let o = vow(&["--track-memory", "run", "tests/pass/util/windows.vow"], "");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "true 8 true\ntrue\nfalse\n", "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

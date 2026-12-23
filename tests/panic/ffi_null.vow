@@ -1,0 +1,4 @@
+// panic: this pointer is null
+import "../../lib/ffi.vow"
+vow main() uses Foreign { let p: Ptr<Int> = null()
+    unsafe { let x = *p } }

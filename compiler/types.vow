@@ -21,12 +21,27 @@ vow is_signed(n: String) -> Bool { n[0] == 'I' }
 /// Canonical name of a built-in type without arguments.
 vow builtin_type(n: String) -> Option<String> {
     if n == "I64" { return Some("Int") }
-    if int_bits(n) > 0 || n == "Float" || n == "Bool" || n == "String" || n == "Unit" || n == "Never" { return Some(n.clone()) }
+    if int_bits(n) > 0 || n == "Float" || n == "F32" || n == "Bool" || n == "String" || n == "Unit" || n == "Never" { return Some(n.clone()) }
     None
 }
-/// Built-in types that hold their argument behind a pointer. A `Task` is a
-/// running thread and its eventual result.
-vow is_pointer(n: String) -> Bool { n == "List" || n == "Box" || n == "Task" || n == "Channel" }
+/// Built-in types that own something behind a pointer. A `Task` is a running
+/// thread and its eventual result; a `Handle` calls a C function at the end.
+vow is_owner(n: String) -> Bool { n == "List" || n == "Box" || n == "Task" || n == "Channel" || n == "Handle" }
+/// C pointers, which may be null; a `MutPtr` may write.
+vow is_raw(n: String) -> Bool { n == "Ptr" || n == "MutPtr" }
+/// Built-in types that take one type argument.
+vow is_pointer(n: String) -> Bool { is_owner(n) || is_raw(n) }
+vow is_float(t: Ty) -> Bool { t.name == "Float" || t.name == "F32" }
+/// A C function pointer.
+vow is_c_fn(n: String) -> Bool { n == "extern:" }
+vow is_address(t: Ty) -> Bool { is_raw(t.name) || is_c_fn(t.name) }
+/// The length of an `Array`, or 0 for other types.
+vow array_len(n: String) -> Int {
+    if !n.starts_with("Array#") { return 0 }
+    var k = 0
+    for i in 6..n.len() { k = k * 10 + (n[i] - '0') as Int }
+    k
+}
 
 vow is_fn(name: String) -> Bool { name.starts_with("vow:") }
 /// A type parameter, while a generic function itself is being checked.
@@ -44,6 +59,13 @@ vow type_text(n: String, a: List<String>) -> String {
         let uses_ = if es.len() == 0 { "" } else { " uses {es.join(", ")}" }
         return "vow({ps.join(", ")}){ret}{uses_}"
     }
+    if is_c_fn(n) {
+        let last = a.len() - 1
+        var ps: List<String> = []
+        for i in 0..last { ps.push(a[i].clone()) }
+        return "extern vow({ps.join(", ")}){if a[last] == "Unit" { "" } else { " -> {a[last]}" }}"
+    }
+    if array_len(n) > 0 { return "Array<{a[0]}, {array_len(n)}>" }
     let name = if n[0] == '\'' { n.slice(1, n.len()) } else { n.clone() }
     if a.len() == 0 { name } else { "{name}<{a.join(", ")}>" }
 }
@@ -142,6 +164,10 @@ choice T {
     /// Calls a function value, which comes first in the list.
     TApply(List<TArg>)
     TClosure(Closure)
+    /// Calls a C function pointer.
+    TCallPtr(Box<TExpr>, List<TExpr>)
+    /// The C function pointer of a function instance.
+    TFnPtr(Int)
     TReturn(Option<Box<TExpr>>)
     TBreak
     TContinue

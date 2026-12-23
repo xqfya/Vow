@@ -1,0 +1,5 @@
+// error: `g` uses Console, but `main` does not declare it
+extern vow run_each(f: extern vow(I32) -> I32)
+vow g(x: I32) -> I32 uses Console { print("a")
+    x }
+vow main() uses Foreign { unsafe { run_each(g) } }

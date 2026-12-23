@@ -1,0 +1,5 @@
+// error: a `Ptr<Int>` is only for reading
+import "../../lib/ffi.vow"
+vow main() uses Foreign { var x = 1
+    let p = pointer_to(edit x) as Ptr<Int>
+    unsafe { *p = 2 } }

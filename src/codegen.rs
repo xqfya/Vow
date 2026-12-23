@@ -24,6 +24,8 @@ enum Place {
     Var(String),
     Field(Box<Place>, usize),
     Index(Box<Place>, String, String),
+    /// Its length is known.
+    Array(Box<Place>, String, i128, String),
     Deref(Box<Place>),
 }
 
@@ -54,11 +56,14 @@ pub struct Gen<'a> {
     n: usize,
     scopes: Vec<Scope>,
     f: usize,
+    /// Whether the program has C pointers.
+    raw: bool,
+    links: Vec<String>,
 }
 
 fn mangle(t: &Ty) -> String {
     let (n, a) = t.head();
-    let mut s = n.replace([':', ','], "_");
+    let mut s = n.replace([':', ',', '#'], "_");
     for x in a {
         s += "$";
         s += &mangle(x);
@@ -86,7 +91,7 @@ pub fn generate(c: &mut Checker, fns: &[TFn], main: Option<usize>, loc: &dyn Fn(
     let mut g = Gen {
         c, fns, loc,
         types: String::new(), protos: String::new(), out: String::new(),
-        done_types: HashSet::new(), nest: 0, later: vec![], threads: String::new(), outside: 0, captured: vec![], by_value: false, ret: Ty::Unit, helpers: HashSet::new(), queue: vec![], n: 0, scopes: vec![], f: 0,
+        done_types: HashSet::new(), nest: 0, later: vec![], threads: String::new(), outside: 0, captured: vec![], by_value: false, ret: Ty::Unit, helpers: HashSet::new(), queue: vec![], n: 0, scopes: vec![], f: 0, raw: false, links: vec![],
     };
     for i in 0..fns.len() {
         g.function(i);
@@ -109,8 +114,19 @@ pub fn generate(c: &mut Checker, fns: &[TFn], main: Option<usize>, loc: &dyn Fn(
     }
     // Only programs that use the network, processes or windows get this part.
     let system = if g.out.contains("sys_") { include_str!("system.h") } else { "" };
+    // The build step reads these lines.
+    let mut native = String::new();
+    if g.raw {
+        w!(native, "#define VOW_RAW");
+    }
+    for l in &g.links {
+        w!(native, "/* vow-link: {l} */");
+    }
+    if g.out.contains("native_open") {
+        native += include_str!("native.h");
+    }
     let secret = if g.out.contains("secret_") { include_str!("secret.h") } else { "" };
-    format!("{}\n{system}\n{secret}\n{}\n{}\n{}\n{}", include_str!("runtime.h"), g.types, g.protos, g.threads, g.out)
+    format!("{}\n{system}\n{secret}\n{native}\n{}\n{}\n{}\n{}", include_str!("runtime.h"), g.types, g.protos, g.threads, g.out)
 }
 
 impl<'a> Gen<'a> {
@@ -120,6 +136,11 @@ impl<'a> Gen<'a> {
         match t {
             Ty::Int(k) => format!("{}int{}_t", if k.signed { "" } else { "u" }, k.bits),
             Ty::Float => "double".into(),
+            Ty::F32 => "float".into(),
+            Ty::Ptr(_) | Ty::MutPtr(_) | Ty::CFn(_) => {
+                self.raw = true;
+                "Raw".into()
+            }
             Ty::Bool => "bool".into(),
             Ty::Str => "Str".into(),
             Ty::Unit | Ty::Never => "Unit".into(),
@@ -145,10 +166,15 @@ impl<'a> Gen<'a> {
                 w!(self.types, "typedef struct {n} {{ Chan *ptr; }} {n};");
                 self.later.push((**e).clone());
             }
+            Ty::Handle(_) => w!(self.types, "typedef struct {n} {{ Shared *ptr; }} {n};"),
+            Ty::Array(e, k) => {
+                let e = self.ty(e);
+                w!(self.types, "typedef struct {n} {{ {e} a[{k}]; }} {n};");
+            }
             Ty::List(e) | Ty::Box(e) | Ty::Task(e) => {
                 // The element may still be incomplete here; a pointer is enough.
                 let en = match &**e {
-                    Ty::List(_) | Ty::Box(_) | Ty::Task(_) | Ty::Channel(_) | Ty::Adt(..) => format!("struct T${}", mangle(e)),
+                    Ty::List(_) | Ty::Box(_) | Ty::Task(_) | Ty::Channel(_) | Ty::Handle(_) | Ty::Array(..) | Ty::Adt(..) => format!("struct T${}", mangle(e)),
                     e => self.ty(e),
                 };
                 let extra = match t {
@@ -291,6 +317,24 @@ impl<'a> Gen<'a> {
                     _ => w!(b, "return hash_mix(h, (uintptr_t)a->ptr);"),
                 }
             }
+            Ty::Array(e, n) => {
+                let el = self.apply(k, e, "a->a[i]", "b->a[i]");
+                let each = format!("for (int64_t i = 0; i < {n}; i++) {{ {el} }}");
+                match k {
+                    "clone" => w!(b, "return *a;"),
+                    "eq" => w!(b, "{each}\nreturn true;"),
+                    "show" => w!(b, "{}\nfor (int64_t i = 0; i < {n}; i++) {{ if (i) {} {el} }}\n{}", put("["), put(", "), put("]")),
+                    "hash" => w!(b, "{each}\nreturn h;"),
+                    _ => {}
+                }
+            }
+            Ty::Handle(_) => match k {
+                "drop" => w!(b, "shared_drop(a->ptr);"),
+                "clone" => w!(b, "atomic_fetch_add(&a->ptr->refs, 1);\nreturn *a;"),
+                "eq" => w!(b, "return a->ptr == b->ptr;"),
+                "show" => w!(b, "{}", put("Handle")),
+                _ => w!(b, "return hash_mix(h, (uintptr_t)a->ptr);"),
+            },
             Ty::Fn(..) => match k {
                 "drop" => w!(b, "if (a->drop) a->drop(a->env);"),
                 "eq" => w!(b, "return a->code == b->code && a->env == b->env;"),
@@ -352,6 +396,8 @@ impl<'a> Gen<'a> {
                     Ty::Int(k) if k.signed => "show_i(o, *a);",
                     Ty::Int(_) => "show_u(o, *a);",
                     Ty::Float => "show_f(o, *a);",
+                    Ty::F32 => "show_f32(o, *a);",
+                    Ty::Ptr(_) | Ty::MutPtr(_) | Ty::CFn(_) => "show_p(o, *a);",
                     Ty::Bool => "if (*a) str_put(o, \"true\", 4); else str_put(o, \"false\", 5);",
                     _ => "str_put(o, \"()\", 2);",
                 };
@@ -359,7 +405,7 @@ impl<'a> Gen<'a> {
                     "eq" => w!(b, "return *a == *b;"),
                     "show" => w!(b, "{show}"),
                     "clone" => w!(b, "return *a;"),
-                    "hash" if *t == Ty::Float => w!(b, "double d = *a == 0 ? 0 : *a; uint64_t u; memcpy(&u, &d, 8); return hash_mix(h, u);"),
+                    "hash" if t.is_float() => w!(b, "double d = *a == 0 ? 0 : *a; uint64_t u; memcpy(&u, &d, 8); return hash_mix(h, u);"),
                     "hash" => w!(b, "return hash_mix(h, (uint64_t)*a);"),
                     _ => {}
                 }
@@ -405,7 +451,13 @@ impl<'a> Gen<'a> {
         match f.decl.kind {
             FnKind::Extern => {
                 let r = if f.ret == Ty::Unit { "void" } else { &ret };
-                w!(self.protos, "extern {r} {}({ps});", f.cname);
+                let name = f.decl.symbol.as_ref().unwrap_or(&f.decl.name);
+                let more = if f.decl.variadic { if f.params.is_empty() { "" } else { ", ..." } } else { "" };
+                // Another name in C, so that it cannot clash with C's own headers.
+                w!(self.protos, "extern {r} {}({ps}{more}) __asm__(VOW_SYMBOL {});", f.cname, c_str(name.as_bytes()));
+                if let Some(l) = f.decl.link.clone().filter(|l| !self.links.contains(l)) {
+                    self.links.push(l);
+                }
                 return;
             }
             FnKind::Builtin => {
@@ -544,11 +596,22 @@ impl<'a> Gen<'a> {
         match &e.kind {
             T::Local(l) => Place::Var(self.local_ref(*l)),
             T::Field(x, i) => Place::Field(Box::new(self.prepare(x)), *i),
+            T::Deref(x) if x.ty.raw().is_some() => {
+                let v = self.val(x);
+                let v = self.temp(&x.ty, &v);
+                let at = self.at(e.span);
+                let c = self.ty(&e.ty);
+                w!(self.out, "NOT_NULL({v}, {at});");
+                Place::Var(format!("(*({c} *){v})"))
+            }
             T::Deref(x) => Place::Deref(Box::new(self.prepare(x))),
             T::Index(x, i) => {
                 let p = self.prepare(x);
                 let i = self.val(i);
                 let at = self.at(e.span);
+                if let Ty::Array(_, n) = &x.ty {
+                    return Place::Array(Box::new(p), i, *n, at);
+                }
                 Place::Index(Box::new(p), i, at)
             }
             _ => {
@@ -569,6 +632,11 @@ impl<'a> Gen<'a> {
                 let b = self.finish(*p);
                 w!(self.out, "BOUNDS({i}, {b}.len, {at});");
                 format!("{b}.ptr[{i}]")
+            }
+            Place::Array(p, i, n, at) => {
+                let b = self.finish(*p);
+                w!(self.out, "BOUNDS({i}, {n}, {at});");
+                format!("{b}.a[{i}]")
             }
         }
     }
@@ -860,6 +928,7 @@ impl<'a> Gen<'a> {
                 Ty::Int(k) if k.signed => format!("INT64_C({v})"),
                 _ => format!("UINT64_C({v})"),
             },
+            T::Float(v) if e.ty == Ty::F32 => format!("((float){v})"),
             T::Float(v) => format!("({v})"),
             T::Bool(v) => v.to_string(),
             T::Str(b) => {
@@ -904,7 +973,7 @@ impl<'a> Gen<'a> {
             }
             T::Neg(x) => {
                 let v = self.val(x);
-                let r = if x.ty == Ty::Float { format!("(-{v})") } else { self.arith(Op::Sub, &x.ty, "0", &v, e.span) };
+                let r = if x.ty.is_float() { format!("(-{v})") } else { self.arith(Op::Sub, &x.ty, "0", &v, e.span) };
                 self.temp(&e.ty, &r)
             }
             T::Not(x) => format!("(!{})", self.val(x)),
@@ -931,7 +1000,7 @@ impl<'a> Gen<'a> {
                         let c = format!("str_cmp(&{}, &{})", v[0], v[1]);
                         self.arith(*op, &Ty::Bool, &c, "0", e.span)
                     }
-                    (Ty::Int(_) | Ty::Float | Ty::Bool, _) => self.arith(*op, &a.ty, &v[0], &v[1], e.span),
+                    (Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::CFn(_), _) => self.arith(*op, &a.ty, &v[0], &v[1], e.span),
                     _ => {
                         let (mut x, mut y) = (v[0].clone(), v[1].clone());
                         if m == Mode::Own {
@@ -979,6 +1048,24 @@ impl<'a> Gen<'a> {
                 }
                 self.temp(&e.ty, &c)
             }
+            T::FnPtr(id) => format!("((Raw){})", self.fns[*id].cname),
+            T::CallPtr(f, args) => {
+                let Ty::CFn(tys) = f.ty.clone() else { unreachable!() };
+                let v = self.val(f);
+                let v = self.temp(&f.ty, &v);
+                let args: Vec<_> = args.iter().map(|a| self.val(a)).collect();
+                let at = self.at(e.span);
+                w!(self.out, "NOT_NULL({v}, {at});");
+                let ts: Vec<_> = tys.iter().map(|t| self.ty(t)).collect();
+                let (ret, ps) = ts.split_last().unwrap();
+                let ret = if e.ty == Ty::Unit { "void" } else { ret };
+                let c = format!("(({ret} (*)({})){v})({})", if ps.is_empty() { "void".into() } else { ps.join(", ") }, args.join(", "));
+                if e.ty == Ty::Unit {
+                    w!(self.out, "{c};");
+                    return "0".into();
+                }
+                self.temp(&e.ty, &c)
+            }
             T::Spawn(id, args) => self.spawn(*id, args, e),
             T::Make(i, fs) => {
                 let vals: Vec<_> = fs.iter().map(|(j, e)| (*j, self.val(e))).collect();
@@ -997,6 +1084,12 @@ impl<'a> Gen<'a> {
             T::List(xs) => {
                 let vals: Vec<_> = xs.iter().map(|x| self.val(x)).collect();
                 let t = self.temp(&e.ty, "{0}");
+                if let Ty::Array(..) = e.ty {
+                    for (i, v) in vals.iter().enumerate() {
+                        w!(self.out, "{t}.a[{i}] = {v};");
+                    }
+                    return t;
+                }
                 if !vals.is_empty() {
                     let n = vals.len();
                     w!(self.out, "{t}.ptr = vow_alloc({n} * sizeof(*{t}.ptr)); {t}.len = {t}.cap = {n};");
@@ -1080,7 +1173,12 @@ impl<'a> Gen<'a> {
                 let at = self.at(e.span);
                 let r = match (&x.ty, &e.ty) {
                     (Ty::Int(_), Ty::Int(_)) if !wrap => format!("CAST({c}, ({}){v}, {at})", self.ty(&x.ty)),
-                    (Ty::Float, Ty::Int(k)) => {
+                    (from, to) if to.raw().is_some_and(|t| *t != Ty::Unit) && from.raw() != to.raw() => {
+                        let t = to.raw().unwrap().clone();
+                        let t = self.ty(&t);
+                        format!("vow_aligned((void *){v}, _Alignof({t}), {at})")
+                    }
+                    (t, Ty::Int(k)) if t.is_float() => {
                         let (lo, hi) = k.range();
                         format!("FCAST({c}, {v}, {lo}.0, {}.0, {at})", hi + 1)
                     }

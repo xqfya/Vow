@@ -1,0 +1,4 @@
+// panic: this pointer is null
+import "../../lib/ffi.vow"
+vow main() uses Foreign { let f: extern vow() -> I32 = unsafe { 0 as U64 as extern vow() -> I32 }
+    unsafe { let x = f() } }

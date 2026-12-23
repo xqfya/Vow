@@ -1,0 +1,4 @@
+// error: a library cannot hold a `String`
+import "../../lib/ffi.vow"
+vow f(l: Library) -> Result<Symbol<String>, String> uses Foreign { unsafe { l.symbol("a") } }
+vow main() { }

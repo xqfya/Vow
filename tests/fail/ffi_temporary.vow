@@ -1,0 +1,3 @@
+// error: this value is gone before the pointer can be used
+import "../../lib/ffi.vow"
+vow main() { let p = c_text("a").data() }

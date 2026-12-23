@@ -1,0 +1,2 @@
+// error: an array holds at least one element
+vow f(x: Array<Int, 0>) { }

@@ -3,6 +3,8 @@ use crate::lexer::Span;
 #[derive(Clone, Debug)]
 /// A function type is named by its signature: `vow:` + one letter per parameter
 /// (b, m or o for its mode) + `:` + effects. Its last argument is the result.
+/// `extern:` is a C function pointer, laid out the same way without modes.
+/// `Array#8` is an array of eight.
 pub struct TypeExpr {
     pub name: String,
     pub args: Vec<TypeExpr>,
@@ -71,6 +73,7 @@ pub enum Ex {
     If(Box<Expr>, Block, Option<Box<Expr>>),
     Match(Mode, Box<Expr>, Vec<(Pat, Expr)>),
     Block(Block),
+    Unsafe(Block),
     Cast(Box<Expr>, TypeExpr, bool),
     Try(Box<Expr>),
     /// Runs a call on its own thread.
@@ -170,7 +173,24 @@ pub struct FnDecl {
     pub ensures: Vec<Expr>,
     pub body: Option<Block>,
     pub kind: FnKind,
+    /// Only callable inside `unsafe { ... }`.
+    pub danger: bool,
+    /// For `extern`: the library it is in, its name there, and whether it takes
+    /// any number of further arguments.
+    pub link: Option<String>,
+    pub symbol: Option<String>,
+    pub variadic: bool,
     pub span: Span,
+}
+
+/// How a type is laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    Vow,
+    /// `extern record`: exactly as C would.
+    C,
+    /// `extern record` without fields: only C knows what is inside.
+    Opaque,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +198,7 @@ pub struct AdtDecl {
     pub name: String,
     pub generics: Vec<String>,
     pub is_enum: bool,
+    pub layout: Layout,
     /// A struct is stored as a single variant.
     pub variants: Vec<(String, Vec<(String, TypeExpr)>)>,
     pub span: Span,

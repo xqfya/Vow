@@ -5,6 +5,8 @@ import "lexer.vow"
 
 /// A function type is named by its signature: `vow:` + one letter per parameter
 /// (b, m or o for its mode) + `:` + effects. Its last argument is the result.
+/// `extern:` is a C function pointer, laid out the same way without modes.
+/// `Array#8` is an array of eight.
 record TypeExpr { name: String, args: List<TypeExpr>, span: Span }
 
 choice Mode {
@@ -58,6 +60,7 @@ choice Ex {
     EIf(Box<Expr>, Block, Option<Box<Expr>>)
     EMatch(Mode, Box<Expr>, List<Arm>)
     EBlock(Block)
+    EUnsafe(Block)
     /// The flag marks a wrapping cast, `as%`.
     ECast(Box<Expr>, TypeExpr, Bool)
     ETry(Box<Expr>)
@@ -118,13 +121,29 @@ record FnDecl {
     ensures_: List<Expr>
     body: Option<Block>
     kind: FnKind
+    /// Only callable inside `unsafe \{ ... \}`.
+    danger: Bool
+    /// For `extern`: the library it is in or "", its name there or "", and
+    /// whether it takes any number of further arguments.
+    link: String
+    symbol: String
+    variadic: Bool
     span: Span
+}
+
+/// How a type is laid out.
+choice Layout {
+    LVow
+    /// `extern record`: exactly as C would.
+    LC
+    /// `extern record` without fields: only C knows what is inside.
+    LOpaque
 }
 
 record FieldDecl { name: String, ty: TypeExpr }
 record VariantDecl { name: String, fields: List<FieldDecl> }
 /// A struct is stored as a single variant.
-record AdtDecl { name: String, generics: List<String>, is_enum: Bool, variants: List<VariantDecl>, span: Span }
+record AdtDecl { name: String, generics: List<String>, is_enum: Bool, layout: Layout, variants: List<VariantDecl>, span: Span }
 record ConstDecl { name: String, ty: TypeExpr, value: Expr, span: Span }
 
 record PactDecl { name: String, fns: List<FnDecl>, span: Span }

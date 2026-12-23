@@ -1,0 +1,4 @@
+// error: expected `extern vow(I32) -> I32`, found `extern vow(Int) -> Int`
+extern vow run_each(f: extern vow(I32) -> I32)
+vow g(x: Int) -> Int { x }
+vow main() uses Foreign { unsafe { run_each(g) } }

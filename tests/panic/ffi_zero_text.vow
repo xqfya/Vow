@@ -1,0 +1,3 @@
+// panic: text for C cannot contain a zero byte
+import "../../lib/ffi.vow"
+vow main() { let t = c_text("a\0b") }

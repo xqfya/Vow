@@ -1,0 +1,3 @@
+// error: calling `f` is unsafe
+vow call(f: extern vow(I32) -> I32) -> I32 uses Foreign { f(1) }
+vow main() { }

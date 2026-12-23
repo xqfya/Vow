@@ -1,0 +1,4 @@
+// error: following a pointer is unsafe
+import "../../lib/ffi.vow"
+vow main() uses Foreign { var x = 1
+    let y = *pointer_to(edit x) }

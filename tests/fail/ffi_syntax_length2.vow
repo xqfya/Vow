@@ -1,0 +1,2 @@
+// error: expected the length of the array
+vow f(x: Array<Int, n>) { }

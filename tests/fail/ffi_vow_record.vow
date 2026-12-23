@@ -1,0 +1,4 @@
+// error: C has no type like `Point`
+record Point { x: Int }
+extern vow f(p: Point)
+vow main() uses Foreign { unsafe { f(Point { x: 1 }) } }

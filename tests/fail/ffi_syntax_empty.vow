@@ -1,0 +1,2 @@
+// error: a C structure needs at least one field
+extern record A { }

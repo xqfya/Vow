@@ -277,7 +277,20 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
         for i in 0..cc.len() { if cc[i] == '/' || cc[i] == '\\' { end = i } }
         if end > 0 { set_env("PATH", "{cc.slice(0, end)};{env("PATH").unwrap_or("")}") }
     }
+    // C pointers may look at the same memory as different types.
+    if c.contains("\n#define VOW_RAW\n") { cmd.push("-fno-strict-aliasing") }
     for a in [tmp.clone(), "-o", out.clone(), "-lm"] { cmd.push(a.clone()) }
+    for l in links(c) {
+        // A path names a file; anything else is a library to look for.
+        if l.contains("/") || l.contains(".") {
+            cmd.push(l.clone())
+        } else if is_windows() {
+            for a in ["-Wl,-Bdynamic", "-l{l}", "-Wl,-Bstatic"] { cmd.push(a.clone()) }
+        } else {
+            cmd.push("-l{l}")
+        }
+    }
+    if !is_windows() && c.contains("native_open") { cmd.push("-ldl") }
     if is_windows() && c.contains("#define VOW_SYSTEM") {
         for l in ["-lwinhttp", "-lgdiplus", "-lgdi32", "-luser32", "-lshell32", "-lcrypt32", "-lole32"] { cmd.push(l.clone()) }
     }
@@ -285,6 +298,19 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
     remove_file(tmp)
     if code == -1 { fail("cannot run {cc}") }
     if code != 0 { fail("the C compiler rejected Vow's output; this is a bug in Vow") }
+}
+
+/// The libraries named by `extern "name" vow`.
+vow links(c: String) -> List<String> {
+    var out: List<String> = []
+    var at = c.find("\n/* vow-link: ", 0)
+    while true {
+        let start = when at { Some(i) => i + 14, None => break }
+        let end = c.find(" */\n", start).unwrap_or(start)
+        out.push(c.slice(start, end))
+        at = c.find("\n/* vow-link: ", end)
+    }
+    out
 }
 
 /// Builds a program that holds `c`'s program encrypted; see lib/locked.vow.

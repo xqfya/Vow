@@ -14,6 +14,7 @@
 #define ZERO(x) memset(&(x), 0, sizeof(x))
 
 typedef uint8_t Unit;
+typedef void *Raw;
 typedef struct { uint8_t *ptr; int64_t len, cap; } Str; /* cap 0: static data */
 
 static int vow_argc;
@@ -140,6 +141,19 @@ static void show_u(Str *o, uint64_t u) {
     do { b[--i] = '0' + u % 10; u /= 10; } while (u);
     str_put(o, b + i, 24 - i);
 }
+static void show_p(Str *o, const void *p) {
+    char b[24];
+    snprintf(b, sizeof b, "0x%" PRIxPTR, (uintptr_t)p);
+    str_put(o, p ? b : "null", p ? strlen(b) : 4);
+}
+static void show_f32(Str *o, float v) {
+    char b[40];
+    if (isnan(v)) { str_put(o, "nan", 3); return; }
+    if (isinf(v)) { str_put(o, v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3); return; }
+    for (int p = 6; p <= 9; p++) { snprintf(b, sizeof b, "%.*g", p, v); if (strtof(b, 0) == v) break; }
+    if (!strpbrk(b, ".e")) strcat(b, ".0");
+    str_put(o, b, strlen(b));
+}
 static void show_f(Str *o, double v) {
     char b[40];
     if (isnan(v)) { str_put(o, "nan", 3); return; }
@@ -180,6 +194,35 @@ INTS(OPS)
 #define CAST(T, v, loc) ({ T r_; if (UNLIKELY(__builtin_add_overflow((v), 0, &r_))) vow_overflow(loc); r_; })
 #define FCAST(T, v, lo, hi, loc) ({ double d_ = (v); if (UNLIKELY(!(d_ > (lo) - 1.0 && d_ >= (lo) && d_ < (hi)))) vow_overflow(loc); (T)d_; })
 #define BOUNDS(i, n, loc) do { if (UNLIKELY((uint64_t)(i) >= (uint64_t)(n))) vow_oob(loc, i, n); } while (0)
+
+/* ---- C pointers ---- */
+#define VOW_TEXT_(x) #x
+#define VOW_TEXT(x) VOW_TEXT_(x)
+#define VOW_SYMBOL VOW_TEXT(__USER_LABEL_PREFIX__)
+#define NOT_NULL(p, loc) do { if (UNLIKELY(!(p))) vow_panic(loc, "this pointer is null"); } while (0)
+static inline void *vow_aligned(void *p, size_t to, const char *loc) {
+    if (UNLIKELY((uintptr_t)p % to)) vow_panic(loc, "this address is not aligned for the type it is converted to");
+    return p;
+}
+static void *native_memory(int64_t n, size_t each) {
+    if (n < 0) vow_panic("allocate", "a negative size");
+    void *p = calloc(n ? n : 1, each);
+    if (!p) vow_panic("allocate", "out of memory");
+    return p;
+}
+/* What a Handle points to. */
+typedef struct { _Atomic int64_t refs; void *ptr; void (*close)(void *); } Shared;
+static Shared *shared_new(void *p, void *close) {
+    if (!p || !close) vow_panic("own", "this pointer is null");
+    Shared *s = vow_alloc(sizeof *s);
+    s->refs = 1; s->ptr = p; s->close = (void (*)(void *))close;
+    return s;
+}
+static void shared_drop(Shared *s) {
+    if (!s || atomic_fetch_sub(&s->refs, 1) != 1) return;
+    s->close(s->ptr);
+    vow_free(s);
+}
 
 /* ---- operating system ---- */
 #ifdef _WIN32

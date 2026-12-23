@@ -1,0 +1,18 @@
+import "../../../lib/ffi.vow"
+import "../../../lib/system.vow"
+
+extern "user32" vow metric(index: I32) -> I32 = "GetSystemMetrics"
+extern "kernel32" vow wide_length(text: Ptr<U16>) -> I32 = "lstrlenW"
+extern "version" vow info_size(file: Ptr<U16>, unused: MutPtr<U32>) -> U32 = "GetFileVersionInfoSizeW"
+
+vow main() -> Result<Unit, String> uses Clock, Console, Foreign {
+    let text = wide_text("héllo 😀")
+    let file = wide_text("kernel32.dll")
+    unsafe { print("{metric(0) > 0} {wide_length(text.data())} {info_size(file.data(), null_mut()) > 0}") }
+    if now_unix() < 0 { return Err("the clock is wrong") }
+    let kernel = open_library("kernel32.dll")?
+    let id: Symbol<extern vow() -> U32> = unsafe { kernel.symbol("GetCurrentProcessId")? }
+    unsafe { print("{id.call() > 0}") }
+    print("{unload(kernel)}")
+    Ok({})
+}

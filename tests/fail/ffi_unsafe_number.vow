@@ -1,0 +1,2 @@
+// error: converting `U64` to `Ptr<U8>` is unsafe
+vow main() { let q = 8 as U64 as Ptr<U8> }

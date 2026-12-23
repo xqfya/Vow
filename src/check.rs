@@ -28,6 +28,7 @@ impl IntK {
 pub enum Ty {
     Int(IntK),
     Float,
+    F32,
     Bool,
     Str,
     Unit,
@@ -37,7 +38,15 @@ pub enum Ty {
     /// A running thread and its eventual result.
     Task(Box<Ty>),
     Channel(Box<Ty>),
+    /// A pointer that may be null; the second kind may write.
+    Ptr(Box<Ty>),
+    MutPtr(Box<Ty>),
+    /// A shared pointer that calls a C function when its last copy goes.
+    Handle(Box<Ty>),
+    Array(Box<Ty>, i128),
     Adt(String, Vec<Ty>),
+    /// A C function pointer: parameter types, then the result.
+    CFn(Vec<Ty>),
     /// Signature as in `TypeExpr`; parameter types, then the result.
     Fn(String, Vec<Ty>),
     /// A type parameter, while a generic function itself is being checked.
@@ -50,6 +59,7 @@ impl Ty {
             Ty::Int(k) if *k == I64 => "Int".into(),
             Ty::Int(k) => format!("{}{}", if k.signed { "I" } else { "U" }, k.bits),
             Ty::Float => "Float".into(),
+            Ty::F32 => "F32".into(),
             Ty::Bool => "Bool".into(),
             Ty::Str => "String".into(),
             Ty::Unit => "Unit".into(),
@@ -58,10 +68,25 @@ impl Ty {
             Ty::Box(t) => return ("Box".into(), std::slice::from_ref(t)),
             Ty::Task(t) => return ("Task".into(), std::slice::from_ref(t)),
             Ty::Channel(t) => return ("Channel".into(), std::slice::from_ref(t)),
+            Ty::Ptr(t) => return ("Ptr".into(), std::slice::from_ref(t)),
+            Ty::MutPtr(t) => return ("MutPtr".into(), std::slice::from_ref(t)),
+            Ty::Handle(t) => return ("Handle".into(), std::slice::from_ref(t)),
+            Ty::Array(t, n) => return (format!("Array#{n}"), std::slice::from_ref(t)),
+            Ty::CFn(a) => return ("extern:".into(), a),
             Ty::Adt(n, a) | Ty::Fn(n, a) => return (n.clone(), a),
             Ty::Param(n) => format!("'{n}"),
         };
         (s, &[])
+    }
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::Float | Ty::F32)
+    }
+    /// What a C pointer of this type points to.
+    pub fn raw(&self) -> Option<&Ty> {
+        match self {
+            Ty::Ptr(t) | Ty::MutPtr(t) => Some(t),
+            _ => None,
+        }
     }
     fn depth(&self) -> usize {
         1 + self.head().1.iter().map(|t| t.depth()).max().unwrap_or(0)
@@ -86,6 +111,13 @@ fn type_text(n: &str, a: &[String]) -> String {
         let es = effects(n);
         let uses = if es.is_empty() { String::new() } else { format!(" uses {}", es.join(", ")) };
         return format!("vow({}){ret}{uses}", ps.join(", "));
+    }
+    if n == "extern:" {
+        let (ret, ps) = a.split_last().unwrap();
+        return format!("extern vow({}){}", ps.join(", "), if ret == "Unit" { String::new() } else { format!(" -> {ret}") });
+    }
+    if let Some(k) = n.strip_prefix("Array#") {
+        return format!("Array<{}, {k}>", a[0]);
     }
     let n = n.trim_start_matches('\'');
     if a.is_empty() { n.into() } else { format!("{n}<{}>", a.join(", ")) }
@@ -194,6 +226,10 @@ pub enum T {
     Spawn(usize, Vec<(Mode, TExpr)>),
     /// Calls a function value, which comes first in the list.
     Apply(Vec<(Mode, TExpr)>),
+    /// Calls a C function pointer.
+    CallPtr(Box<TExpr>, Vec<TExpr>),
+    /// The C function pointer of a function instance.
+    FnPtr(usize),
     Closure(Box<Closure>),
     Return(Option<Box<TExpr>>),
     Break,
@@ -298,6 +334,8 @@ pub struct Checker {
     /// `loops.len()` inside the innermost parallel loop, or 0 outside one.
     parallel: usize,
     contract: bool,
+    /// How many `unsafe` blocks we are in.
+    danger: usize,
     bounds: Vec<Bound>,
     frames: Vec<Frame>,
     /// Function parameters taken as `edit`. What they do may change variables
@@ -339,6 +377,7 @@ fn builtin_ty(n: &str) -> Option<Ty> {
         "U32" => int(false, 32),
         "U64" => int(false, 64),
         "Float" => Some(Ty::Float),
+        "F32" => Some(Ty::F32),
         "Bool" => Some(Ty::Bool),
         "String" => Some(Ty::Str),
         "Unit" => Some(Ty::Unit),
@@ -354,6 +393,9 @@ pub fn pointer(n: &str) -> Option<fn(Box<Ty>) -> Ty> {
         "Box" => Some(Ty::Box),
         "Task" => Some(Ty::Task),
         "Channel" => Some(Ty::Channel),
+        "Ptr" => Some(Ty::Ptr),
+        "MutPtr" => Some(Ty::MutPtr),
+        "Handle" => Some(Ty::Handle),
         _ => None,
     }
 }
@@ -549,14 +591,33 @@ impl Checker {
         }
         if let Some(make) = pointer(&t.name) {
             arity(1)?;
+            // Only a pointer can refer to what C keeps to itself.
+            if let Some(d) = self.adts.get(&t.args[0].name).filter(|d| d.layout == Layout::Opaque && matches!(t.name.as_str(), "Ptr" | "MutPtr" | "Handle") && !map.contains_key(&t.args[0].name)) {
+                return Ok(make(Box::new(Ty::Adt(d.name.clone(), vec![]))));
+            }
             // A pointer has a known size whatever it points to.
             let a = Box::new(if self.nest > 0 { self.resolve_name(&t.args[0], map)? } else { self.resolve(&t.args[0], map)? });
             return Ok(make(a));
         }
-        if is_fn(t) {
+        if let Some(n) = t.name.strip_prefix("Array#") {
+            let el = self.resolve(&t.args[0], map)?;
+            if !self.is_copy(&el) || matches!(el, Ty::Unit | Ty::Never) {
+                return err_help(t.span, format!("an `Array` cannot hold `{el}`"), "arrays are for numbers, pointers and other values that can simply be copied; use a `List`");
+            }
+            return Ok(Ty::Array(Box::new(el), n.parse().unwrap()));
+        }
+        if is_fn(t) || t.name == "extern:" {
             let mut args = Vec::new();
             for a in &t.args {
                 args.push(if self.nest > 0 { self.resolve_name(a, map)? } else { self.resolve(a, map)? });
+            }
+            if t.name == "extern:" {
+                for (i, a) in args.iter().enumerate() {
+                    if !(self.c_value(a) || i + 1 == args.len() && *a == Ty::Unit) {
+                        return self.not_c(a, t.args[i].span);
+                    }
+                }
+                return Ok(Ty::CFn(args));
             }
             return Ok(Ty::Fn(t.name.clone(), args));
         }
@@ -566,6 +627,9 @@ impl Checker {
             }
             return unknown(t.span, "type", &t.name, self.adts.keys());
         };
+        if d.layout == Layout::Opaque {
+            return err_help(t.span, format!("only C knows what is inside `{}`, so it needs a pointer", t.name), format!("use `Ptr<{0}>` or `MutPtr<{0}>`", t.name));
+        }
         arity(d.generics.len())?;
         let mut args = Vec::new();
         for a in &t.args {
@@ -574,6 +638,64 @@ impl Checker {
         let ty = Ty::Adt(t.name.clone(), args);
         self.adt_at(&ty, t.span)?;
         Ok(ty)
+    }
+
+    /// Whether C can take and return `t` by value.
+    fn c_value(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::CFn(_) => true,
+            Ty::Adt(n, _) => self.adts.get(n).is_some_and(|d| d.layout == Layout::C),
+            // A generic function is checked again for each real type.
+            Ty::Param(_) => true,
+            _ => false,
+        }
+    }
+    fn not_c<X>(&self, t: &Ty, span: Span) -> Res<X> {
+        let help = match t {
+            Ty::Str => "pass `c_text(text)` through a `Ptr<U8>`; see lib/ffi.vow".to_string(),
+            Ty::List(e) => format!("pass a `Ptr<{e}>` made with `data`; see lib/ffi.vow"),
+            Ty::Array(e, _) => format!("C passes arrays as a pointer: `Ptr<{e}>`"),
+            Ty::Adt(n, _) if self.adts.get(n).is_some_and(|d| !d.is_enum) => format!("declare it as `extern record {n}`, or pass a pointer to it"),
+            Ty::Fn(..) => "use a C function pointer: `extern vow(...)`".into(),
+            _ => "use numbers, `Bool`, `Ptr`, `MutPtr`, `extern vow(...)` or an `extern record`".into(),
+        };
+        err_help(span, format!("C has no type like `{t}`"), help)
+    }
+    fn need_unsafe(&self, what: &str, span: Span) -> Res<()> {
+        if self.danger > 0 {
+            return Ok(());
+        }
+        err_help(span, format!("{what} is unsafe, because the compiler cannot check it"), "make sure it is right, then wrap it in `unsafe { ... }`")
+    }
+    /// The C function pointer of a Vow or C function.
+    fn fn_pointer(&mut self, n: &str, want: &Ty, span: Span) -> Res<(T, Ty)> {
+        let all = self.fns[n].clone();
+        let d = &all[0];
+        if all.len() > 1 || !d.generics.is_empty() || d.kind == FnKind::Builtin || d.variadic {
+            return err_help(span, format!("`{n}` has no single address"), "write a function of its own for C to call");
+        }
+        let none = HashMap::new();
+        let mut tys = Vec::new();
+        for p in &d.params {
+            let t = self.resolve(&p.ty, &none)?;
+            if p.mode == Mode::Mut || !self.c_value(&t) {
+                return if p.mode == Mode::Mut { err_help(p.span, "C cannot pass an argument as `edit`", "take a `MutPtr` instead") } else { self.not_c(&t, p.span) };
+            }
+            tys.push(t);
+        }
+        tys.push(match &d.ret {
+            Some(t) => self.resolve(t, &none)?,
+            None => Ty::Unit,
+        });
+        let ty = Ty::CFn(tys);
+        if ty != *want {
+            return self.mismatch(span, want, &ty);
+        }
+        for e in &d.effects {
+            self.need_effect(e, n, span)?;
+        }
+        let id = self.instance(d, vec![], span)?;
+        Ok((T::FnPtr(id), ty))
     }
 
     fn adt_at(&mut self, ty: &Ty, span: Span) -> Res<Rc<Adt>> {
@@ -612,7 +734,15 @@ impl Checker {
         for (v, fs) in &d.variants {
             let mut out = Vec::new();
             for (f, t) in fs {
-                out.push((f.clone(), self.resolve(t, &map)?));
+                let ty = self.resolve(t, &map)?;
+                let mut el = &ty;
+                while let Ty::Array(e, _) = el {
+                    el = e;
+                }
+                if d.layout == Layout::C && !self.c_value(el) {
+                    return self.not_c(el, t.span);
+                }
+                out.push((f.clone(), ty));
             }
             variants.push((v.clone(), out));
         }
@@ -640,7 +770,7 @@ impl Checker {
     }
     pub fn is_copy(&mut self, t: &Ty) -> bool {
         match t {
-            Ty::Str | Ty::List(_) | Ty::Box(_) | Ty::Task(_) | Ty::Channel(_) | Ty::Fn(..) | Ty::Param(_) => false,
+            Ty::Handle(_) | Ty::Str | Ty::List(_) | Ty::Box(_) | Ty::Task(_) | Ty::Channel(_) | Ty::Fn(..) | Ty::Param(_) => false,
             Ty::Adt(..) => self.adt(t).copy,
             _ => true,
         }
@@ -724,6 +854,7 @@ impl Checker {
         self.scopes = vec![HashMap::new()];
         self.loops = vec![];
         self.parallel = 0;
+        self.danger = 0;
         self.fname = d.name.clone();
         if let Some(t) = &d.self_ty {
             let map = self.subst.clone();
@@ -742,8 +873,11 @@ impl Checker {
                 return err(p.span, format!("parameter `{}` appears twice", p.name));
             }
             let ty = self.resolve(&p.ty, &map)?;
-            if d.kind == FnKind::Extern && !matches!(ty, Ty::Int(_) | Ty::Float | Ty::Bool) {
-                return err(p.span, "extern functions can only take numbers and booleans for now");
+            if d.kind == FnKind::Extern && p.mode == Mode::Mut {
+                return err_help(p.span, "C cannot take an argument as `edit`", "take a `MutPtr`, and pass `pointer_to(edit x)`");
+            }
+            if d.kind == FnKind::Extern && !self.c_value(&ty) {
+                return self.not_c(&ty, p.span);
             }
             let kind = match p.mode {
                 Mode::Mut => LK::RefMut,
@@ -756,8 +890,8 @@ impl Checker {
             }
             params.push(l);
         }
-        if d.kind == FnKind::Extern && !matches!(ret, Ty::Int(_) | Ty::Float | Ty::Bool | Ty::Unit) {
-            return err(d.span, "extern functions can only return numbers and booleans for now");
+        if d.kind == FnKind::Extern && ret != Ty::Unit && !self.c_value(&ret) {
+            return self.not_c(&ret, d.span);
         }
         self.effects = vec![];
         self.contract = true;
@@ -790,7 +924,7 @@ impl Checker {
             }
             None => None,
         };
-        let cname = if d.kind == FnKind::Extern { d.name.clone() } else { format!("v{i}_{}", d.name) };
+        let cname = if d.kind == FnKind::Extern { format!("c{i}_{}", d.name) } else { format!("v{i}_{}", d.name) };
         Ok(TFn { decl: d, cname, targs, params, locals: std::mem::take(&mut self.locals), ret, body, requires, ensures, result })
     }
 
@@ -798,7 +932,8 @@ impl Checker {
 
     fn mismatch<X>(&self, span: Span, want: &Ty, got: &Ty) -> Res<X> {
         let help = match (want, got) {
-            (Ty::Int(_) | Ty::Float, Ty::Int(_) | Ty::Float) => Some(format!("convert it with `as {want}`")),
+            (Ty::Int(_) | Ty::Float | Ty::F32, Ty::Int(_) | Ty::Float | Ty::F32) => Some(format!("convert it with `as {want}`")),
+            (Ty::Ptr(a), Ty::MutPtr(b)) if a == b => Some(format!("convert it with `as {want}`")),
             (Ty::Str, _) => Some("turn a value into text with \"{value}\"".into()),
             (Ty::Adt(n, _), _) if n == "Option" => Some("wrap the value in `Some(...)`".into()),
             (_, Ty::Adt(n, _)) if n == "Option" || n == "Result" => Some("unwrap it with `when` or `?`".into()),
@@ -860,7 +995,7 @@ impl Checker {
     }
     /// An expression whose value is discarded.
     fn effect_expr(&mut self, e: &Expr) -> Res<TExpr> {
-        let want = matches!(e.kind, Ex::If(..) | Ex::Match(..) | Ex::Block(_)).then_some(Ty::Unit);
+        let want = matches!(e.kind, Ex::If(..) | Ex::Match(..) | Ex::Block(_) | Ex::Unsafe(_)).then_some(Ty::Unit);
         let t = self.check(e, want.as_ref())?;
         if matches!(&t.ty, Ty::Adt(n, _) if n == "Result") {
             return err_help(e.span, "this `Result` is ignored, so a failure would go unnoticed", "handle it with `when`, or pass the error on with `?`");
@@ -1007,7 +1142,7 @@ impl Checker {
     fn pair(&mut self, a: &Expr, b: &Expr) -> Res<(TExpr, TExpr)> {
         fn literal(e: &Expr) -> bool {
             match &e.kind {
-                Ex::Int(_) | Ex::List(_) => true,
+                Ex::Int(_) | Ex::Float(_) | Ex::List(_) => true,
                 Ex::Name(n) => n == "None",
                 Ex::Neg(e) => literal(e),
                 Ex::Bin(_, a, b) => literal(a) && literal(b),
@@ -1027,9 +1162,9 @@ impl Checker {
     fn arith_ok(&self, op: Op, t: &Ty, span: Span) -> Res<()> {
         let int = matches!(t, Ty::Int(_));
         let ok = match op {
-            Op::Add => int || *t == Ty::Float || *t == Ty::Str,
-            Op::Sub | Op::Mul | Op::Div => int || *t == Ty::Float,
-            Op::Lt | Op::Le | Op::Gt | Op::Ge => int || *t == Ty::Float || *t == Ty::Str,
+            Op::Add => int || t.is_float() || *t == Ty::Str,
+            Op::Sub | Op::Mul | Op::Div => int || t.is_float(),
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => int || t.is_float() || *t == Ty::Str,
             _ => int,
         };
         if ok {
@@ -1056,14 +1191,14 @@ impl Checker {
             }
             Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 (l, r) = self.pair(a, b)?;
-                if !matches!(op, Op::Eq | Op::Ne) && !matches!(l.ty, Ty::Int(_) | Ty::Float | Ty::Str) {
+                if !matches!(op, Op::Eq | Op::Ne) && !matches!(l.ty, Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Str) {
                     return self.compare(op, l, r, span);
                 }
                 ty = Ty::Bool;
             }
             _ => {
                 match want {
-                    Some(w @ (Ty::Int(_) | Ty::Float)) => {
+                    Some(w @ (Ty::Int(_) | Ty::Float | Ty::F32)) => {
                         let x = self.check(a, Some(w))?;
                         if x.ty == *w {
                             r = self.check_as(b, w)?;
@@ -1218,12 +1353,20 @@ impl Checker {
             };
             let v = self.check(e, None)?;
             let fits = self.overloads(name, &v.ty);
+            if let (Ty::Array(_, n), "len", 1) = (&v.ty, name, all.len()) {
+                let n = TExpr { kind: T::Int(*n), ty: Ty::Int(I64), span };
+                return Ok((T::Block(vec![TStmt::Expr(v)], Some(Box::new(n))), Ty::Int(I64)));
+            }
             let Some(best) = fits.first() else {
                 return err(span, format!("no version of `{name}` accepts `{}`", v.ty));
             };
             first = Some(v);
             best.clone()
         };
+        if d.danger {
+            self.need_unsafe(&format!("calling `{name}`"), span)?;
+        }
+        let rest = if d.variadic { all.split_off(d.params.len().min(all.len())) } else { vec![] };
         if d.params.len() != all.len() {
             return err(span, format!("`{name}` takes {} argument(s), found {}", d.params.len(), all.len()));
         }
@@ -1249,7 +1392,17 @@ impl Checker {
                 }
                 _ => self.arg(e, &p.ty, &d.generics, &mut map, p.mode)?,
             };
+            if d.kind == FnKind::Builtin && (name == "data" || name == "pointer") && !is_place(&v) {
+                return err_help(e.span, "this value is gone before the pointer can be used", "store it in a variable first, which then keeps it alive");
+            }
             out.push(self.pass(name, p.mode, mark, v, e.span)?);
+        }
+        for (_, e) in rest {
+            let v = self.check(e, None)?;
+            if !self.c_value(&v.ty) || matches!(v.ty, Ty::Adt(..)) {
+                return self.not_c(&v.ty, e.span);
+            }
+            out.push((Mode::Own, v));
         }
         let mut targs = Vec::new();
         for g in &d.generics {
@@ -1273,6 +1426,9 @@ impl Checker {
         };
         if d.kind == FnKind::Builtin && name == "clone" && self.has_task(&targs[0], &mut vec![]) {
             return err_help(span, format!("cannot clone `{}`, because a task or function value has only one owner", targs[0]), "share the data it needs instead, or make another one");
+        }
+        if d.kind == FnKind::Builtin && name == "as_function" && !matches!(targs[0], Ty::CFn(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Param(_)) {
+            return err_help(span, format!("a library cannot hold a `{}`", targs[0]), "say what you are looking for, for example: Symbol<extern vow(I32) -> I32>");
         }
         let id = self.instance(&d, targs, span)?;
         Ok((T::Call(id, out), ret))
@@ -1299,6 +1455,21 @@ impl Checker {
     }
     /// Calls a function value.
     fn apply(&mut self, f: TExpr, name: &str, args: &[Arg], span: Span) -> Res<(T, Ty)> {
+        if let Ty::CFn(tys) = f.ty.clone() {
+            self.need_unsafe(&format!("calling `{name}`"), span)?;
+            let (ret, ps) = tys.split_last().unwrap();
+            if ps.len() != args.len() {
+                return err(span, format!("`{name}` takes {} argument(s), found {}", ps.len(), args.len()));
+            }
+            let mut out = Vec::new();
+            for (a, t) in args.iter().zip(ps) {
+                if a.mode == Mode::Mut {
+                    return err_help(a.expr.span, "C cannot take an argument as `edit`", "pass `pointer_to(edit x)`");
+                }
+                out.push(self.check_as(&a.expr, t)?);
+            }
+            return Ok((T::CallPtr(Box::new(f), out), ret.clone()));
+        }
         let Ty::Fn(sig, tys) = f.ty.clone() else {
             return err(f.span, format!("this is `{}`, not a function", f.ty));
         };
@@ -1491,10 +1662,10 @@ impl Checker {
         let lending = std::mem::take(&mut self.lending).0;
         let (kind, ty) = match &e.kind {
             Ex::Int(v) => match want {
-                Some(Ty::Float) => (T::Float(format!("{v}.0")), Ty::Float),
+                Some(w) if w.is_float() => (T::Float(format!("{v}.0")), w.clone()),
                 _ => self.int(*v, want, span)?,
             },
-            Ex::Float(v) => (T::Float(v.clone()), Ty::Float),
+            Ex::Float(v) => (T::Float(v.clone()), if want == Some(&Ty::F32) { Ty::F32 } else { Ty::Float }),
             Ex::Byte(v) => (T::Int(*v as i128), Ty::Int(U8)),
             Ex::Bool(v) => (T::Bool(*v), Ty::Bool),
             Ex::Str(parts) => {
@@ -1537,7 +1708,10 @@ impl Checker {
                 } else if self.variants.contains_key(n) {
                     return err_help(span, format!("several choices have a variant `{n}`"), format!("write it as `ChoiceName.{n}`"));
                 } else if self.fns.contains_key(n) {
-                    self.closure(e, hint_of(want), lending)?
+                    match want {
+                        Some(w @ Ty::CFn(_)) => self.fn_pointer(n, w, span)?,
+                        _ => self.closure(e, hint_of(want), lending)?,
+                    }
                 } else {
                     let names: Vec<String> = self.scopes.iter().flat_map(|s| s.keys().cloned()).chain(self.consts.keys().cloned()).collect();
                     return unknown(span, "name", n, names.iter());
@@ -1545,14 +1719,14 @@ impl Checker {
             }
             Ex::Neg(x) => {
                 if let Ex::Int(v) = x.kind {
-                    if want == Some(&Ty::Float) {
-                        (T::Float(format!("-{v}.0")), Ty::Float)
+                    if let Some(w) = want.filter(|w| w.is_float()) {
+                        (T::Float(format!("-{v}.0")), w.clone())
                     } else {
                         self.int(-v, want, span)?
                     }
                 } else {
                     let v = self.check(x, want)?;
-                    if !matches!(v.ty, Ty::Float | Ty::Int(IntK { signed: true, .. })) {
+                    if !matches!(v.ty, Ty::Float | Ty::F32 | Ty::Int(IntK { signed: true, .. })) {
                         return err(span, format!("cannot negate `{}`", v.ty));
                     }
                     let ty = v.ty.clone();
@@ -1568,19 +1742,29 @@ impl Checker {
             }
             Ex::Deref(x) => {
                 let v = self.check(x, None)?;
+                if let Some(t) = v.ty.raw().cloned() {
+                    self.need_unsafe("following a pointer", span)?;
+                    if t == Ty::Unit || matches!(&t, Ty::Adt(n, _) if self.adts[n].layout == Layout::Opaque) {
+                        return err_help(span, format!("nothing is known about what this `{}` points to", v.ty), "convert it first, for example: *(p as Ptr<I32>)");
+                    }
+                    return Ok(TExpr { kind: T::Deref(Box::new(v)), ty: t, span });
+                }
                 let Ty::Box(t) = v.ty.clone() else {
                     return err(span, format!("`*` opens a `Box`, but this is `{}`", v.ty));
                 };
                 (T::Deref(Box::new(v)), *t)
             }
             Ex::Bin(op, a, b) => self.bin(*op, a, b, want, span)?,
+            Ex::Closure(..) if matches!(want, Some(Ty::CFn(_))) => {
+                return err_help(span, "C needs a function with a name here", "C cannot hold what a closure captures; pass data through a pointer argument");
+            }
             Ex::Closure(..) => self.closure(e, hint_of(want), lending)?,
             Ex::Apply(f, args) => {
                 let f = self.check(f, None)?;
                 self.apply(f, "this function", args, span)?
             }
             Ex::Call(n, args) => {
-                if let Some(l) = self.lookup(n).filter(|l| matches!(self.locals[*l].ty, Ty::Fn(..)) || !self.fns.contains_key(n)) {
+                if let Some(l) = self.lookup(n).filter(|l| matches!(self.locals[*l].ty, Ty::Fn(..) | Ty::CFn(_)) || !self.fns.contains_key(n)) {
                     let (kind, ty) = self.local(l);
                     let (kind, ty) = self.apply(TExpr { kind, ty, span }, n, args, span)?;
                     return Ok(TExpr { kind, ty, span });
@@ -1628,7 +1812,7 @@ impl Checker {
                 let v = self.check(x, None)?;
                 let ix = self.check_as(i, &Ty::Int(I64))?;
                 match v.ty.clone() {
-                    Ty::List(t) => (T::Index(Box::new(v), Box::new(ix)), *t),
+                    Ty::List(t) | Ty::Array(t, _) => (T::Index(Box::new(v), Box::new(ix)), *t),
                     Ty::Str => {
                         let d = self.fns["byte_at"][0].clone();
                         let id = self.instance(&d, vec![], span)?;
@@ -1663,7 +1847,8 @@ impl Checker {
             }
             Ex::List(xs) => {
                 let mut el = match want {
-                    Some(Ty::List(t)) => Some((**t).clone()),
+                    Some(Ty::Array(t, n)) if *n != xs.len() as i128 => return err(span, format!("`Array<{t}, {n}>` needs {n} value(s), found {}", xs.len())),
+                    Some(Ty::List(t) | Ty::Array(t, _)) => Some((**t).clone()),
                     _ => None,
                 };
                 let mut out = Vec::new();
@@ -1680,6 +1865,9 @@ impl Checker {
                 let Some(el) = el else {
                     return err_help(span, "cannot tell what this empty list holds", "add a type, for example: let xs: List<Int> = []");
                 };
+                if let Some(w @ Ty::Array(..)) = want {
+                    return Ok(TExpr { kind: T::List(out), ty: w.clone(), span });
+                }
                 (T::List(out), Ty::List(Box::new(el)))
             }
             Ex::If(c, t, f) => {
@@ -1709,13 +1897,30 @@ impl Checker {
                 let t = self.block(b, want)?;
                 return Ok(t);
             }
+            Ex::Unsafe(b) => {
+                self.need_effect("Foreign", "unsafe", span)?;
+                self.danger += 1;
+                let t = self.block(b, want);
+                self.danger -= 1;
+                return t;
+            }
             Ex::Cast(x, t, wrap) => {
                 let map = self.subst.clone();
                 let to = self.resolve(t, &map)?;
-                let v = self.check(x, None)?;
+                let v = self.check(x, Some(&to).filter(|t| matches!(t, Ty::CFn(_))))?;
+                let address = |t: &Ty| matches!(t, Ty::Ptr(_) | Ty::MutPtr(_) | Ty::CFn(_));
+                let number = Ty::Int(IntK { signed: false, bits: 64 });
+                let same = v.ty == to || matches!((&v.ty, &to), (Ty::MutPtr(a), Ty::Ptr(b)) if a == b);
+                if !wrap && address(&to) && (address(&v.ty) || v.ty == number) && !same {
+                    self.need_unsafe(&format!("converting `{}` to `{to}`", v.ty), span)?;
+                }
                 let ok = match (&v.ty, &to) {
+                    (a, b) if address(b) => !wrap && (address(a) || *a == number),
+                    (a, b) if address(a) => !wrap && *b == number,
                     (Ty::Int(_), Ty::Int(_)) => true,
-                    (Ty::Int(_), Ty::Float) | (Ty::Float, Ty::Int(_)) | (Ty::Bool, Ty::Int(_)) | (Ty::Float, Ty::Float) => !wrap,
+                    (Ty::Int(_), t) | (t, Ty::Int(_)) if t.is_float() => !wrap,
+                    (Ty::Bool, Ty::Int(_)) => !wrap,
+                    (a, b) if a.is_float() && b.is_float() => !wrap,
                     _ => false,
                 };
                 if !ok {
@@ -1727,8 +1932,17 @@ impl Checker {
             Ex::Try(x) => {
                 self.not_parallel("`?`", span)?;
                 self.known_ret(span)?;
-                let v = self.check(x, None)?;
                 let ret = self.ret.0.clone();
+                // What is wanted from `f()?` says what is wanted from `f()`.
+                let inner = match (want, &ret) {
+                    (Some(w), Ty::Adt(n, a)) if (n == "Result" || n == "Option") && matches!(x.kind, Ex::Call(..) | Ex::Method(..)) => {
+                        let mut a = a.clone();
+                        a[0] = w.clone();
+                        Some(Ty::Adt(n.clone(), a))
+                    }
+                    _ => None,
+                };
+                let v = self.check(x, inner.as_ref())?;
                 match (&v.ty, &ret) {
                     (Ty::Adt(a, x), Ty::Adt(b, y)) if a == b && (a == "Option" || (a == "Result" && x[1] == y[1])) => {
                         let ty = x[0].clone();

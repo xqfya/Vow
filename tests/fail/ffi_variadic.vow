@@ -1,0 +1,4 @@
+// error: C has no type like `String`
+extern vow printf(f: Ptr<U8>, ...) -> I32
+vow f(p: Ptr<U8>) uses Foreign { unsafe { printf(p, "a") } }
+vow main() { }

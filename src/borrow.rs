@@ -93,6 +93,7 @@ impl Borrow<'_> {
                 }
                 Some(p)
             }
+            T::Deref(x) if x.ty.raw().is_some() => None,
             T::Index(x, _) | T::Deref(x) => self.path(x),
             _ => None,
         }
@@ -109,6 +110,7 @@ impl Borrow<'_> {
     fn prepare(&mut self, e: &TExpr) -> Res<()> {
         match &e.kind {
             T::Local(_) => Ok(()),
+            T::Deref(x) if x.ty.raw().is_some() => self.value(x),
             T::Field(x, _) | T::Deref(x) => self.prepare(x),
             T::Index(x, i) => {
                 self.prepare(x)?;
@@ -120,6 +122,16 @@ impl Borrow<'_> {
 
     /// Phase 2: actually touch the place.
     fn access(&mut self, e: &TExpr, write: bool, whole: bool) -> Res<()> {
+        let mut at = e;
+        while let T::Field(x, _) | T::Index(x, _) | T::Deref(x) = &at.kind {
+            if write && matches!(x.ty, Ty::Ptr(_)) && matches!(at.kind, T::Deref(_)) {
+                return err_help(e.span, format!("a `{}` is only for reading", x.ty), "changing what it points to needs a `MutPtr`");
+            }
+            if x.ty.raw().is_some() {
+                break;
+            }
+            at = x;
+        }
         self.touch(e, write, whole)?;
         match self.path(e) {
             Some(p) if write => self.can_write(p.root, e.span),
@@ -360,7 +372,11 @@ impl Borrow<'_> {
 
     fn rvalue(&mut self, e: &TExpr) -> Res<()> {
         match &e.kind {
-            T::Int(_) | T::Float(_) | T::Bool(_) | T::Str(_) => Ok(()),
+            T::Int(_) | T::Float(_) | T::Bool(_) | T::Str(_) | T::FnPtr(_) => Ok(()),
+            T::CallPtr(f, args) => {
+                self.value(f)?;
+                args.iter().try_for_each(|e| self.value(e))
+            }
             T::Local(_) | T::Field(..) | T::Index(..) | T::Deref(_) => self.value(e),
             T::Interp(ps) => {
                 for p in ps {

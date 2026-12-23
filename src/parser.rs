@@ -9,7 +9,7 @@ pub const EFFECTS: &[&str] = &["Console", "File", "Clock", "Env", "Process", "Th
 const RESERVED: &[&str] = &[
     "vow", "record", "choice", "let", "var", "if", "else", "while", "for", "in", "when", "return", "break",
     "continue", "true", "false", "edit", "take", "uses", "expects", "promises", "import", "const", "extern", "pact", "keeps",
-    "builtin", "as", "spawn", "parallel",
+    "builtin", "as", "spawn", "parallel", "unsafe",
 ];
 
 pub struct Parser<'a> {
@@ -156,6 +156,16 @@ impl<'a> Parser<'a> {
             self.expect(")")?;
             return Ok(t);
         }
+        if self.kw("extern") {
+            if !self.kw("vow") {
+                return err_help(self.span(), format!("expected `vow`, found {}", self.describe()), "a C function pointer is written like this: extern vow(I32) -> I32");
+            }
+            self.expect("(")?;
+            let mut args = self.list(")", |p| p.ty())?;
+            let end = s.to(self.prev());
+            args.push(if self.eat("->") { self.ty()? } else { TypeExpr { name: "Unit".into(), args: vec![], span: end } });
+            return Ok(TypeExpr { name: "extern:".into(), args, span: s.to(self.prev()) });
+        }
         if self.kw("vow") {
             self.expect("(")?;
             let mut sig = String::from("vow:");
@@ -182,6 +192,21 @@ impl<'a> Parser<'a> {
             return Ok(TypeExpr { name: sig, args, span: s.to(self.prev()) });
         }
         let name = self.ident("a type")?;
+        if name == "Array" && self.is("<") {
+            let (t, n) = self.with(true, false, |p| {
+                p.bump();
+                let t = p.ty()?;
+                p.expect(",")?;
+                let at = p.span();
+                let Tok::Int(n) = p.bump() else { return err(at, "expected the length of the array") };
+                if !(1..=1 << 30).contains(&n) {
+                    return err(at, "an array holds at least one element, and at most 1073741824");
+                }
+                p.expect(">")?;
+                Ok((t, n))
+            })?;
+            return Ok(TypeExpr { name: format!("Array#{n}"), args: vec![t], span: s.to(self.prev()) });
+        }
         let args = if self.eat("<") { self.list(">", |p| p.ty())? } else { vec![] };
         Ok(TypeExpr { name, args, span: s.to(self.prev()) })
     }
@@ -259,6 +284,7 @@ impl<'a> Parser<'a> {
             self.expect("{")?;
             return Ok(Item::Keep(KeepDecl { pact, generics, bounds, ty, fns: self.members(false)?, span }));
         }
+        let danger = self.kw("unsafe");
         let kind = if self.kw("builtin") {
             FnKind::Builtin
         } else if self.kw("extern") {
@@ -266,18 +292,45 @@ impl<'a> Parser<'a> {
         } else {
             FnKind::Normal
         };
-        if self.kw("vow") {
-            return Ok(Item::Fn(self.func(kind)?));
+        let mut link = None;
+        if kind == FnKind::Extern {
+            if let Tok::Str(p) = self.peek().clone() {
+                let span = self.span();
+                self.bump();
+                let [StrTok::Lit(b)] = p.as_slice() else { return err(span, "expected the name of a library") };
+                let n = String::from_utf8_lossy(b).to_string();
+                let plain = |c: char| c.is_alphanumeric() || " _-+./".contains(c);
+                if n.is_empty() || n.starts_with('-') || !n.chars().all(plain) {
+                    return err(span, "this is not a library name or a file path");
+                }
+                link = Some(n);
+            }
+            if link.is_none() && !danger && self.is_kw("record") {
+                self.bump();
+                let name = self.type_name()?;
+                let layout = if self.eat("{") { Layout::C } else { Layout::Opaque };
+                let fields = if layout == Layout::C { self.fields()? } else { vec![] };
+                if layout == Layout::C && fields.is_empty() {
+                    return err_help(s, "a C structure needs at least one field", "leave out the braces if C keeps its fields to itself");
+                }
+                return Ok(Item::Adt(AdtDecl { variants: vec![(name.clone(), fields)], name, generics: vec![], is_enum: false, layout, span: s }));
+            }
         }
-        if kind != FnKind::Normal {
-            return err(self.span(), "expected `vow`");
+        if self.kw("vow") {
+            let mut f = self.func(kind)?;
+            f.danger |= danger;
+            f.link = link;
+            return Ok(Item::Fn(f));
+        }
+        if kind != FnKind::Normal || danger {
+            return err(self.span(), format!("expected `vow`, found {}", self.describe()));
         }
         if self.kw("record") {
             let name = self.type_name()?;
             let generics = self.generics()?;
             self.expect("{")?;
             let fields = self.fields()?;
-            return Ok(Item::Adt(AdtDecl { variants: vec![(name.clone(), fields)], name, generics, is_enum: false, span: s }));
+            return Ok(Item::Adt(AdtDecl { variants: vec![(name.clone(), fields)], name, generics, is_enum: false, layout: Layout::Vow, span: s }));
         }
         if self.kw("choice") {
             let name = self.type_name()?;
@@ -300,7 +353,7 @@ impl<'a> Parser<'a> {
                     return err(self.span(), "expected `,` or a new line between variants");
                 }
             }
-            return Ok(Item::Adt(AdtDecl { name, generics, is_enum: true, variants, span: s }));
+            return Ok(Item::Adt(AdtDecl { name, generics, is_enum: true, layout: Layout::Vow, variants, span: s }));
         }
         if self.kw("const") {
             let name = self.ident("a constant name")?;
@@ -347,15 +400,27 @@ impl<'a> Parser<'a> {
         }
         let (generics, bounds) = self.bounded()?;
         self.expect("(")?;
-        let params = self.list(")", |p| {
+        let mut variadic = false;
+        let mut params = self.list(")", |p| {
             let ps = p.span();
+            if variadic {
+                return err(ps, "nothing can follow `...`");
+            }
+            if kind == FnKind::Extern && p.eat("...") {
+                variadic = true;
+                return Ok(Param { name: String::new(), mode: Mode::Own, ty: TypeExpr { name: "Unit".into(), args: vec![], span: ps }, span: ps });
+            }
             let name = p.ident("a parameter name")?;
             p.expect(":")?;
             let mode = p.mode();
             Ok(Param { name, mode, ty: p.ty()?, span: ps })
         })?;
+        if variadic {
+            params.pop();
+        }
         let ret = if self.eat("->") { Some(self.ty()?) } else { None };
         let (mut effects, mut requires, mut ensures) = (vec![], vec![], vec![]);
+        let mut symbol = None;
         loop {
             if self.kw("uses") {
                 loop {
@@ -374,14 +439,25 @@ impl<'a> Parser<'a> {
         }
         if kind == FnKind::Extern {
             effects.push("Foreign".into());
+            if self.eat("=") {
+                let at = self.span();
+                symbol = match self.bump() {
+                    Tok::Str(p) => match p.as_slice() {
+                        [StrTok::Lit(b)] if !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"_$.@?".contains(c)) => Some(String::from_utf8_lossy(b).to_string()),
+                        _ => return err(at, "this is not the name of a C function"),
+                    },
+                    _ => return err_help(at, "expected the name of the C function", "for example: extern vow message_box(...) -> I32 = \"MessageBoxW\""),
+                };
+            }
         }
+        let danger = kind == FnKind::Extern;
         // A pact may give a function a default body.
         let kind = if kind == FnKind::Required && self.is("{") { FnKind::Normal } else { kind };
         if kind == FnKind::Required && requires.len() + ensures.len() > 0 {
             return err(s, "only functions with a body can have `expects` and `promises`");
         }
         let body = if kind == FnKind::Normal { Some(self.block()?) } else { None };
-        Ok(FnDecl { id: 0, name, generics, bounds, self_ty: None, params, ret, effects, requires, ensures, body, kind, span: s })
+        Ok(FnDecl { id: 0, name, generics, bounds, self_ty: None, params, ret, effects, requires, ensures, body, kind, danger, link: None, symbol, variadic, span: s })
     }
 
     fn block(&mut self) -> Res<Block> {
@@ -689,6 +765,10 @@ impl<'a> Parser<'a> {
                         Ok(arms)
                     })?;
                     Ex::Match(mode, Box::new(e), arms)
+                }
+                "unsafe" => {
+                    self.bump();
+                    Ex::Unsafe(self.block()?)
                 }
                 "return" => {
                     self.bump();

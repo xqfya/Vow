@@ -1,0 +1,4 @@
+// error: converting `Ptr<U8>` to `MutPtr<U8>` is unsafe
+import "../../lib/ffi.vow"
+vow main() { let p: Ptr<U8> = null()
+    let q = p as MutPtr<U8> }

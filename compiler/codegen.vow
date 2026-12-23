@@ -9,6 +9,7 @@ import "borrow.vow"
 const RUNTIME: String = embed("../src/runtime.h")
 /// Only programs that use the network, processes or windows get this part.
 const SYSTEM: String = embed("../src/system.h")
+const NATIVE: String = embed("../src/native.h")
 const SECRET: String = embed("../src/secret.h")
 const BUILTINS: String = embed("../lib/builtins.txt")
 
@@ -47,6 +48,8 @@ choice Place {
     PlField(Box<Place>, Int)
     PlIndex(Box<Place>, String, String)
     PlDeref(Box<Place>)
+    /// Its length is known.
+    PlArray(Box<Place>, String, Int, String)
 }
 
 record Helper { kind: String, ty: Ty }
@@ -80,6 +83,9 @@ record Gen {
     scopes: List<Scope>
     /// The function being generated.
     f: Int
+    /// Whether the program has C pointers.
+    raw: Bool
+    links: List<String>
 }
 
 vow line(g: edit Gen, s: String) {
@@ -88,7 +94,7 @@ vow line(g: edit Gen, s: String) {
 }
 
 vow mangle(t: Ty) -> String {
-    var s = t.name.replace_all(":", "_").replace_all(",", "_")
+    var s = t.name.replace_all(":", "_").replace_all(",", "_").replace_all("#", "_")
     for a in t.args { s += "${mangle(a)}" }
     s
 }
@@ -114,7 +120,7 @@ vow c_str(b: String) -> String {
 
 vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
     var g = Gen {
-        c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0
+        c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0, raw: false, links: []
     }
     for i in 0..x.fns.len() { gen_fn(x, edit g, i, x.fns[i]) }
     when main {
@@ -129,7 +135,11 @@ vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
     }
     let system = if g.out.contains("sys_") { SYSTEM } else { "" }
     let secret = if g.out.contains("secret_") { SECRET } else { "" }
-    [RUNTIME, system, secret, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
+    // The build step reads these lines.
+    var native = if g.raw { "#define VOW_RAW\n" } else { "" }
+    for l in g.links { native += "/* vow-link: {l} */\n" }
+    if g.out.contains("native_open") { native += NATIVE }
+    [RUNTIME, system, secret, native, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
 }
 vow gen_main(x: Input, g: edit Gen, f: TFn) {
     g.line("int main(int argc, char **argv) \{\n  vow_init(argc, argv);")
@@ -152,6 +162,7 @@ vow c_type(x: Input, g: edit Gen, t: Ty) -> String {
     if t.is_int() { return "{if is_signed(t.name) { "" } else { "u" }}int{int_bits(t.name)}_t" }
     when t.name {
         "Float" => return "double"
+        "F32" => return "float"
         "Bool" => return "bool"
         "String" => return "Str"
         "Unit" => return "Unit"
@@ -159,6 +170,10 @@ vow c_type(x: Input, g: edit Gen, t: Ty) -> String {
         _ => {}
     }
     if is_fn(t.name) { return "Fn" }
+    if is_address(t) {
+        g.raw = true
+        return "Raw"
+    }
     let n = "T${mangle(t)}"
     if !g.done.contains(t) {
         g.done.insert(t.clone(), true)
@@ -180,10 +195,19 @@ vow define(x: Input, g: edit Gen, t: Ty, n: String) {
         g.later.push(t.args[0].clone())
         return
     }
+    if t.is("Handle") {
+        g.types += "typedef struct {n} \{ Shared *ptr; \} {n};\n"
+        return
+    }
+    if array_len(t.name) > 0 {
+        let e = c_type(x, edit g, t.args[0])
+        g.types += "typedef struct {n} \{ {e} a[{array_len(t.name)}]; \} {n};\n"
+        return
+    }
     if is_pointer(t.name) {
         // The element may still be incomplete here; a pointer is enough.
         let e = t.args[0].clone()
-        let en = if is_pointer(e.name) || is_adt(x.p, e) { "struct T${mangle(e)}" } else { c_type(x, edit g, e) }
+        let en = if is_owner(e.name) || array_len(e.name) > 0 || is_adt(x.p, e) { "struct T${mangle(e)}" } else { c_type(x, edit g, e) }
         let extra = if t.is("List") { " int64_t len, cap;" } else if t.is("Task") { " pthread_t thread;" } else { "" }
         g.types += "typedef struct {n} \{ {en} *ptr;{extra} \} {n};\n"
         g.later.push(e)
@@ -257,7 +281,11 @@ vow helper_body(x: Input, g: edit Gen, k: String, t: Ty) {
         list_helper(x, edit g, k, t, t.args[0])
     } else if t.is("Box") {
         box_helper(x, edit g, k, t, t.args[0])
-    } else if is_pointer(t.name) {
+    } else if t.is("Handle") {
+        handle_helper(k)
+    } else if array_len(t.name) > 0 {
+        array_helper(x, edit g, k, t.args[0], array_len(t.name))
+    } else if is_owner(t.name) {
         thread_helper(x, edit g, k, t.is("Task"), t.args[0])
     } else if is_fn(t.name) {
         when k {
@@ -288,6 +316,26 @@ vow list_helper(x: Input, g: edit Gen, k: String, t: Ty, e: Ty) -> String {
         "eq" => "if (a->len != b->len) return false;\n{each}\nreturn true;\n"
         "show" => "{put("[")}\nfor (int64_t i = 0; i < a->len; i++) \{ if (i) {put(", ")} {el} \}\n{put("]")}\n"
         _ => "{each}\nreturn hash_mix(h, a->len);\n"
+    }
+}
+vow array_helper(x: Input, g: edit Gen, k: String, e: Ty, n: Int) -> String {
+    let el = apply(x, edit g, k, e, "a->a[i]", "b->a[i]")
+    let each = "for (int64_t i = 0; i < {n}; i++) \{ {el} \}"
+    when k {
+        "clone" => "return *a;\n"
+        "eq" => "{each}\nreturn true;\n"
+        "show" => "{put("[")}\nfor (int64_t i = 0; i < {n}; i++) \{ if (i) {put(", ")} {el} \}\n{put("]")}\n"
+        "hash" => "{each}\nreturn h;\n"
+        _ => ""
+    }
+}
+vow handle_helper(k: String) -> String {
+    when k {
+        "drop" => "shared_drop(a->ptr);\n"
+        "clone" => "atomic_fetch_add(&a->ptr->refs, 1);\nreturn *a;\n"
+        "eq" => "return a->ptr == b->ptr;\n"
+        "show" => "{put("Handle")}\n"
+        _ => "return hash_mix(h, (uintptr_t)a->ptr);\n"
     }
 }
 vow box_helper(x: Input, g: edit Gen, k: String, t: Ty, e: Ty) -> String {
@@ -361,7 +409,7 @@ vow prim_helper(k: String, t: Ty) -> String {
         "eq" => "return *a == *b;\n"
         "clone" => "return *a;\n"
         "hash" => {
-            if t.is("Float") {
+            if t.is_float() {
                 "double d = *a == 0 ? 0 : *a; uint64_t u; memcpy(&u, &d, 8); return hash_mix(h, u);\n"
             } else {
                 "return hash_mix(h, (uint64_t)*a);\n"
@@ -372,6 +420,10 @@ vow prim_helper(k: String, t: Ty) -> String {
                 if is_signed(t.name) { "show_i(o, *a);\n" } else { "show_u(o, *a);\n" }
             } else if t.is("Float") {
                 "show_f(o, *a);\n"
+            } else if t.is("F32") {
+                "show_f32(o, *a);\n"
+            } else if is_address(t) {
+                "show_p(o, *a);\n"
             } else if t.is("Bool") {
                 "if (*a) str_put(o, \"true\", 4); else str_put(o, \"false\", 5);\n"
             } else {
@@ -413,7 +465,12 @@ vow gen_fn(x: Input, g: edit Gen, i: Int, f: TFn) {
     let name = x.p.fns[f.decl].name.clone()
     when x.p.fns[f.decl].kind {
         Extern => {
-            g.protos += "extern {if f.ret.is("Unit") { "void" } else { ret.clone() }} {f.cname}({ps});\n"
+            let d = x.p.fns[f.decl].clone()
+            let symbol = if d.symbol != "" { d.symbol.clone() } else { name }
+            let more = if d.variadic && f.params.len() > 0 { ", ..." } else { "" }
+            // Another name in C, so that it cannot clash with C's own headers.
+            g.protos += "extern {if f.ret.is("Unit") { "void" } else { ret.clone() }} {f.cname}({ps}{more}) __asm__(VOW_SYMBOL {c_str(symbol)});\n"
+            if d.link != "" && !g.links.contains(d.link) { g.links.push(d.link.clone()) }
             return
         }
         Builtin => {
@@ -554,10 +611,19 @@ vow prepare(x: Input, g: edit Gen, e: TExpr) -> Place {
     when e.kind {
         TLocal(l) => PlVar(local_ref(x, edit g, l))
         TField(b, i) => PlField(box(prepare(x, edit g, *b)), i)
-        TDeref(b) => PlDeref(box(prepare(x, edit g, *b)))
+        TDeref(b) => {
+            if !is_raw((*b).ty.name) { return PlDeref(box(prepare(x, edit g, *b))) }
+            let v = val(x, edit g, *b)
+            let v = temp(x, edit g, (*b).ty, v)
+            let c = c_type(x, edit g, e.ty)
+            g.line("NOT_NULL({v}, {at(x, e.span)});")
+            PlVar("(*({c} *){v})")
+        }
         TIndex(b, i) => {
             let q = prepare(x, edit g, *b)
             let i = val(x, edit g, *i)
+            let n = array_len((*b).ty.name)
+            if n > 0 { return PlArray(box(q), i, n, at(x, e.span)) }
             PlIndex(box(q), i, at(x, e.span))
         }
         _ => {
@@ -576,6 +642,11 @@ vow finish(g: edit Gen, q: Place) -> String {
             let base = finish(edit g, *b)
             g.line("BOUNDS({i}, {base}.len, {loc});")
             "{base}.ptr[{i}]"
+        }
+        PlArray(b, i, n, loc) => {
+            let base = finish(edit g, *b)
+            g.line("BOUNDS({i}, {n}, {loc});")
+            "{base}.a[{i}]"
         }
     }
 }
@@ -822,6 +893,23 @@ vow gen_call(x: Input, g: edit Gen, id: Int, list: List<TArg>, e: TExpr) -> Stri
     }
     temp(x, edit g, e.ty, c)
 }
+vow gen_call_ptr(x: Input, g: edit Gen, f: TExpr, list: List<TExpr>, e: TExpr) -> String {
+    let v = val(x, edit g, f)
+    let v = temp(x, edit g, f.ty, v)
+    var vals: List<String> = []
+    for a in list { vals.push(val(x, edit g, a)) }
+    g.line("NOT_NULL({v}, {at(x, e.span)});")
+    var ps: List<String> = []
+    for a in f.ty.args { ps.push(c_type(x, edit g, a)) }
+    let last = ps.pop().unwrap_or("")
+    let ret = if e.ty.is("Unit") { "void" } else { last }
+    let c = "(({ret} (*)({if ps.len() == 0 { "void" } else { ps.join(", ") }})){v})({vals.join(", ")})"
+    if e.ty.is("Unit") {
+        g.line("{c};")
+        return "0"
+    }
+    temp(x, edit g, e.ty, c)
+}
 vow gen_spawn(x: Input, g: edit Gen, id: Int, list: List<TArg>, e: TExpr) -> String {
     var vals: List<String> = []
     for a in list { vals.push(val(x, edit g, a.expr)) }
@@ -898,7 +986,7 @@ vow c_int(n: Num, t: Ty) -> String {
 vow val(x: Input, g: edit Gen, e: TExpr) -> String {
     when e.kind {
         TInt(n) => c_int(n, e.ty)
-        TFloat(t) => "({t})"
+        TFloat(t) => if e.ty.is("F32") { "((float){t})" } else { "({t})" }
         TBool(b) => "{b}"
         TStr(t) => temp(x, edit g, e.ty, "LIT({c_str(t)}, {t.len()})")
         TInterp(parts) => {
@@ -921,7 +1009,7 @@ vow val(x: Input, g: edit Gen, e: TExpr) -> String {
         }
         TNeg(v) => {
             let a = val(x, edit g, *v)
-            let r = if e.ty.is("Float") { "(-{a})" } else { arith(x, Sub, e.ty, "0", a, e.span) }
+            let r = if e.ty.is_float() { "(-{a})" } else { arith(x, Sub, e.ty, "0", a, e.span) }
             temp(x, edit g, e.ty, r)
         }
         TNot(v) => "(!{val(x, edit g, *v)})"
@@ -934,6 +1022,8 @@ vow val(x: Input, g: edit Gen, e: TExpr) -> String {
         TCall(id, list) => gen_call(x, edit g, id, list, e)
         TApply(list) => gen_call(x, edit g, -1, list, e)
         TSpawn(id, list) => gen_spawn(x, edit g, id, list, e)
+        TFnPtr(id) => "((Raw){x.fns[id].cname})"
+        TCallPtr(f, list) => gen_call_ptr(x, edit g, *f, list, e)
         TMake(i, fs) => {
             var vals: List<String> = []
             var inner: List<String> = []
@@ -958,6 +1048,10 @@ vow val(x: Input, g: edit Gen, e: TExpr) -> String {
             for v in xs { vals.push(val(x, edit g, v)) }
             let t = temp(x, edit g, e.ty, "\{0\}")
             let n = vals.len()
+            if array_len(e.ty.name) > 0 {
+                for i, v in vals { g.line("{t}.a[{i}] = {v};") }
+                return t
+            }
             if n > 0 { g.line("{t}.ptr = vow_alloc({n} * sizeof(*{t}.ptr)); {t}.len = {t}.cap = {n};") }
             for i in 0..n {
                 consume(edit g, vals[i])
@@ -1060,7 +1154,7 @@ vow gen_bin(x: Input, g: edit Gen, op: Op, a: TExpr, b: TExpr, e: TExpr) -> Stri
         "str_add(&{l}, &{r})"
     } else if a.ty.is("String") && is_order(op) {
         "(str_cmp(&{l}, &{r}) {symbol(op)} 0)"
-    } else if a.ty.is_int() || a.ty.is("Float") || a.ty.is("Bool") {
+    } else if a.ty.is_int() || a.ty.is_float() || a.ty.is("Bool") || is_address(a.ty) {
         arith(x, op, a.ty, l, r, e.span)
     } else {
         if m == Own {
@@ -1078,7 +1172,9 @@ vow gen_cast(x: Input, g: edit Gen, v: TExpr, wrap: Bool, e: TExpr) -> String {
     let loc = at(x, e.span)
     let r = if v.ty.is_int() && e.ty.is_int() && !wrap {
         "CAST({c}, ({c_type(x, edit g, v.ty)}){a}, {loc})"
-    } else if v.ty.is("Float") && e.ty.is_int() {
+    } else if is_raw(e.ty.name) && !e.ty.args[0].is("Unit") && !(is_raw(v.ty.name) && v.ty.args == e.ty.args) {
+        "vow_aligned((void *){a}, _Alignof({c_type(x, edit g, e.ty.args[0])}), {loc})"
+    } else if v.ty.is_float() && e.ty.is_int() {
         let bits = int_bits(e.ty.name) as U64
         let half = (1 as U64) << (bits - 1)
         let lo = if is_signed(e.ty.name) { "-{half}" } else { "0" }

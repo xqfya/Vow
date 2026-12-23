@@ -235,6 +235,11 @@ fn find_cc() -> PathBuf {
     fail("no C compiler found\n  = help: install GCC or Clang, or set VOW_CC to its path")
 }
 
+/// The libraries named by `extern "name" vow`.
+fn links(c: &str) -> impl Iterator<Item = &str> {
+    c.lines().filter_map(|l| l.strip_prefix("/* vow-link: ")?.strip_suffix(" */"))
+}
+
 fn build(c: &str, out: &Path, debug: bool, track: bool, window: bool) {
     let tmp = out.with_extension(format!("{}.vow.c", std::process::id()));
     std::fs::write(&tmp, c).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", tmp.display())));
@@ -247,7 +252,24 @@ fn build(c: &str, out: &Path, debug: bool, track: bool, window: bool) {
     if cfg!(windows) {
         cmd.args(["-static", "-Wl,--stack,67108864"]);
     }
+    // C pointers may look at the same memory as different types.
+    if c.contains("\n#define VOW_RAW\n") {
+        cmd.arg("-fno-strict-aliasing");
+    }
     cmd.arg(&tmp).arg("-o").arg(out).arg("-lm");
+    for l in links(c) {
+        // A path names a file; anything else is a library to look for.
+        if l.contains(['/', '.']) {
+            cmd.arg(l);
+        } else if cfg!(windows) {
+            cmd.arg("-Wl,-Bdynamic").arg(format!("-l{l}")).arg("-Wl,-Bstatic");
+        } else {
+            cmd.arg(format!("-l{l}"));
+        }
+    }
+    if !cfg!(windows) && c.contains("native_open") {
+        cmd.arg("-ldl");
+    }
     if cfg!(windows) && window {
         cmd.arg("-mwindows");
     }
