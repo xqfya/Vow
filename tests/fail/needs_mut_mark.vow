@@ -1,0 +1,4 @@
+// error: changes this argument
+vow f(x: edit Int) { x = 1 }
+vow main() { var y = 0
+ f(y) }

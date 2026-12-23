@@ -1,0 +1,11 @@
+Pair { a: "x", b: 1 }
+2 More("a", More("b", End))
+red blue Red false
+1 0 10 -10 6 5
+12 0
+1000 Some("w999") None true
+["", "apple", "apple", "fig", "pear"] true true
+pear-fig-apple-apple-
+["a", "b", "", "c"] Some(2) false
+[[1], []] {literal} "q" é
+Some(None) ["a\"b\n"]

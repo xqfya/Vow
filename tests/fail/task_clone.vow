@@ -1,0 +1,4 @@
+// error: has only one owner
+vow f() {}
+vow main() uses Thread { let ts = [Some(spawn f())]
+ let us = ts.clone() }

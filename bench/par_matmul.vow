@@ -1,0 +1,17 @@
+vow make(n: Int, k: Float) -> List<Float> {
+    var m = filled(n * n, 0.0)
+    for i in 0..n { for j in 0..n { m[i * n + j] = k * (i - j) as Float * (i + j) as Float } }
+    m
+}
+vow main() uses Console, Thread, Clock {
+    let n = 1200
+    let a = make(n, 0.5)
+    let b = make(n, 0.25)
+    var c = filled(n, filled(n, 0.0))
+    let start = now_ns()
+    for i, row in parallel edit c { for k in 0..n {
+        let x = a[i * n + k]
+        for j in 0..n { row[j] += x * b[k * n + j] }
+    } }
+    print("{c[n / 2][n / 2] as Int} {now_ns() - start}")
+}

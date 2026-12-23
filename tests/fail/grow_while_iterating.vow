@@ -1,0 +1,3 @@
+// error: in use by an enclosing
+vow main() { var xs = ["a"]
+ for x in xs { xs.push("b") } }

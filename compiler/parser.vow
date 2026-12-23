@@ -1,0 +1,812 @@
+// Tokens -> syntax tree. A newline ends a statement unless we are inside
+// parentheses or brackets, or the next line starts with `.`.
+
+import "ast.vow"
+
+const EFFECTS: String = "Console, File, Clock, Env, Process, Thread, Network, Window, Foreign"
+const RESERVED: String = " vow record choice let var if else while for in when return break continue true false edit take uses expects promises import const extern pact keeps builtin as spawn parallel "
+
+record Parser {
+    toks: List<Token>
+    pos: Int
+    /// Newlines are insignificant (inside parentheses or brackets).
+    free: Bool
+    /// `Name \{` is not a struct literal (inside conditions).
+    no_struct: Bool
+}
+
+/// The part of the parser's state that depends on the surrounding syntax.
+record Context { free: Bool, no_struct: Bool }
+
+vow enter(p: edit Parser, free: Bool, no_struct: Bool) -> Context {
+    let old = Context { free: p.free, no_struct: p.no_struct }
+    p.free = free
+    p.no_struct = no_struct
+    old
+}
+vow restore(p: edit Parser, c: Context) {
+    p.free = c.free
+    p.no_struct = c.no_struct
+}
+
+vow parse(toks: take List<Token>) -> Result<List<Item>, Diag> {
+    var p = Parser { toks: toks, pos: 0, free: false, no_struct: false }
+    var items: List<Item> = []
+    while !p.at_end() { items.push(p.item()?) }
+    Ok(items)
+}
+
+vow is_upper(s: String) -> Bool { s.len() > 0 && s[0] >= 'A' && s[0] <= 'Z' }
+vow is_reserved(s: String) -> Bool { RESERVED.contains(" {s} ") }
+
+vow at_end(p: Parser) -> Bool { p.toks[p.pos].tok == KEof }
+vow span(p: Parser) -> Span { p.toks[p.pos].span }
+vow prev(p: Parser) -> Span { p.toks[max(p.pos - 1, 0)].span }
+vow raw_nl(p: Parser) -> Bool { p.toks[p.pos].nl }
+vow nl(p: Parser) -> Bool { p.raw_nl() && !p.free }
+vow bump(p: edit Parser) { if p.pos + 1 < p.toks.len() { p.pos += 1 } }
+vow is(p: Parser, s: String) -> Bool { when p.toks[p.pos].tok { KP(q) => q == s, _ => false } }
+vow is_kw(p: Parser, s: String) -> Bool { when p.toks[p.pos].tok { KIdent(q) => q == s, _ => false } }
+vow eat(p: edit Parser, s: String) -> Bool {
+    let r = p.is(s)
+    if r { p.bump() }
+    r
+}
+vow kw(p: edit Parser, s: String) -> Bool {
+    let r = p.is_kw(s)
+    if r { p.bump() }
+    r
+}
+vow describe(p: Parser) -> String {
+    when p.toks[p.pos].tok {
+        KIdent(s) => "`{s}`"
+        KP(s) => "`{s}`"
+        KEof => "the end of the file"
+        KStr(_) => "a string"
+        _ => "a number"
+    }
+}
+vow expect(p: edit Parser, s: String) -> Result<Span, Diag> {
+    let at = p.span()
+    if p.eat(s) { Ok(at) } else { err(at, "expected `{s}`, found {p.describe()}") }
+}
+vow ident(p: edit Parser, what: String) -> Result<String, Diag> {
+    let name = when p.toks[p.pos].tok {
+        KIdent(s) => s.clone()
+        _ => return err(p.span(), "expected {what}, found {p.describe()}")
+    }
+    if is_reserved(name) { return err(p.span(), "expected {what}, but `{name}` is a keyword") }
+    p.bump()
+    Ok(name)
+}
+vow mode(p: edit Parser) -> Mode {
+    if p.kw("edit") { Mut } else if p.kw("take") { Own } else { Borrow }
+}
+/// After a list item: whether another may follow.
+vow more(p: edit Parser, close: String) -> Bool { p.eat(",") && !p.is(close) }
+
+vow type_expr(p: edit Parser) -> Result<TypeExpr, Diag> {
+    let s = p.span()
+    if p.eat("(") {
+        let t = p.type_expr()?
+        p.expect(")")?
+        return Ok(t)
+    }
+    if p.kw("vow") { return p.fn_type(s) }
+    let name = p.ident("a type")?
+    var args: List<TypeExpr> = []
+    if p.eat("<") {
+        let c = p.enter(true, false)
+        var go = !p.is(">")
+        while go {
+            args.push(p.type_expr()?)
+            go = p.more(">")
+        }
+        p.expect(">")?
+        p.restore(c)
+    }
+    Ok(TypeExpr { name: name, args: args, span: s.to(p.prev()) })
+}
+/// The rest of a function type, after `vow`.
+vow fn_type(p: edit Parser, s: Span) -> Result<TypeExpr, Diag> {
+    p.expect("(")?
+    var sig = "vow:"
+    var args: List<TypeExpr> = []
+    let c = p.enter(true, false)
+    var go = !p.is(")")
+    while go {
+        sig += when p.mode() { Borrow => "b", Mut => "m", Own => "o" }
+        args.push(p.type_expr()?)
+        go = p.more(")")
+    }
+    p.expect(")")?
+    p.restore(c)
+    let end = s.to(p.prev())
+    args.push(if p.eat("->") { p.type_expr()? } else { TypeExpr { name: "Unit", args: [], span: end } })
+    sig += ":"
+    if p.kw("uses") {
+        var es = [p.effect()?]
+        // A comma may also start the next parameter.
+        while p.is(",") && p.effect_next() {
+            p.bump()
+            es.push(p.effect()?)
+        }
+        sig += sorted_effects(es).join(",")
+    }
+    Ok(TypeExpr { name: sig, args: args, span: s.to(p.prev()) })
+}
+vow effect_next(p: Parser) -> Bool { when p.toks[p.pos + 1].tok { KIdent(w) => is_effect(w), _ => false } }
+vow is_effect(w: String) -> Bool { EFFECTS.split(", ").contains(w) }
+/// Effects in their standard order, each once.
+vow sorted_effects(es: List<String>) -> List<String> { EFFECTS.split(", ").filter(|e| es.contains(e)) }
+
+vow effect(p: edit Parser) -> Result<String, Diag> {
+    let s = p.span()
+    let e = p.ident("an effect")?
+    if !is_effect(e) { return err_help(s, "unknown effect `{e}`", "effects are: {EFFECTS}") }
+    Ok(e)
+}
+/// Type parameters with the pacts they must keep: `<T: Ordered + Shape>`.
+vow bounded(p: edit Parser, bounds: edit List<Bound>) -> Result<List<String>, Diag> {
+    var names: List<String> = []
+    if !p.eat("<") { return Ok(names) }
+    let c = p.enter(true, false)
+    var go = !p.is(">")
+    while go {
+        let param = p.ident("a type parameter")?
+        if p.eat(":") {
+            var more = true
+            while more {
+                let span = p.span()
+                bounds.push(Bound { param: param.clone(), pact_: p.ident("a pact")?, span: span })
+                more = p.eat("+")
+            }
+        }
+        names.push(param)
+        go = p.more(">")
+    }
+    p.expect(">")?
+    p.restore(c)
+    Ok(names)
+}
+/// The functions inside a pact or `keeps`; the `\{` is already consumed.
+vow members(p: edit Parser, in_pact: Bool) -> Result<List<FnDecl>, Diag> {
+    var list: List<FnDecl> = []
+    while !p.eat("\}") {
+        let s = p.span()
+        if !p.kw("vow") { return err(s, "expected `vow`, found {p.describe()}") }
+        let f = p.func(if in_pact { Required } else { Normal })?
+        if f.generics.len() > 0 { return err(f.span, "functions in a pact cannot have their own type parameters yet") }
+        list.push(f)
+    }
+    Ok(list)
+}
+vow keep_item(p: edit Parser, s: Span) -> Result<Item, Diag> {
+    let name = p.ident("a type")?
+    var bounds: List<Bound> = []
+    let generics = p.bounded(edit bounds)?
+    let span = s.to(p.prev())
+    let ty = TypeExpr { name: name, args: generics.map(|g| TypeExpr { name: g.clone(), args: [], span: span }), span: span }
+    if !p.kw("keeps") {
+        return err_help(p.span(), "expected `keeps`, found {p.describe()}", "for example: Circle keeps Shape \{ ... \}")
+    }
+    let at = p.span()
+    let target = p.type_name()?
+    p.expect("\{")?
+    Ok(IKeep(KeepDecl { pact_: target, generics: generics, bounds: bounds, ty: ty, fns: p.members(false)?, span: at }))
+}
+vow generics(p: edit Parser) -> Result<List<String>, Diag> {
+    var out: List<String> = []
+    if p.eat("<") {
+        let c = p.enter(true, false)
+        var go = !p.is(">")
+        while go {
+            out.push(p.ident("a type parameter")?)
+            go = p.more(">")
+        }
+        p.expect(">")?
+        p.restore(c)
+    }
+    Ok(out)
+}
+
+vow item(p: edit Parser) -> Result<Item, Diag> {
+    let s = p.span()
+    if p.kw("pact") {
+        let name = p.type_name()?
+        p.expect("\{")?
+        return Ok(IPact(PactDecl { name: name, fns: p.members(true)?, span: s }))
+    }
+    let named = when p.toks[p.pos].tok { KIdent(w) => is_upper(w), _ => false }
+    if named { return p.keep_item(s) }
+    let kind = if p.kw("builtin") { Builtin } else if p.kw("extern") { Extern } else { Normal }
+    if p.kw("vow") { return Ok(IFn(p.func(kind)?)) }
+    if kind != Normal { return err(p.span(), "expected `vow`") }
+    if p.kw("record") {
+        let name = p.type_name()?
+        let generics = p.generics()?
+        p.expect("\{")?
+        let variants = [VariantDecl { name: name.clone(), fields: p.fields()? }]
+        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: false, variants: variants, span: s }))
+    }
+    if p.kw("choice") {
+        let name = p.type_name()?
+        let generics = p.generics()?
+        p.expect("\{")?
+        var variants: List<VariantDecl> = []
+        while !p.eat("\}") {
+            let v = p.type_name()?
+            var fields: List<FieldDecl> = []
+            if p.eat("(") {
+                let c = p.enter(true, false)
+                var go = !p.is(")")
+                while go {
+                    fields.push(FieldDecl { name: "{fields.len()}", ty: p.type_expr()? })
+                    go = p.more(")")
+                }
+                p.expect(")")?
+                p.restore(c)
+            }
+            variants.push(VariantDecl { name: v, fields: fields })
+            if !p.eat(",") && !p.raw_nl() && !p.is("\}") {
+                return err(p.span(), "expected `,` or a new line between variants")
+            }
+        }
+        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: true, variants: variants, span: s }))
+    }
+    if p.kw("const") {
+        let name = p.ident("a constant name")?
+        p.expect(":")?
+        let ty = p.type_expr()?
+        p.expect("=")?
+        return Ok(IConst(ConstDecl { name: name, ty: ty, value: p.expr()?, span: s }))
+    }
+    if p.kw("import") {
+        let path = when p.toks[p.pos].tok { KStr(parts) => lit_only(parts), _ => None }
+        p.bump()
+        when take path {
+            Some(t) => return Ok(IImport(t, s.to(p.prev())))
+            None => return err_help(s, "expected a file path", "for example: import \"shapes.vow\"")
+        }
+    }
+    err_help(s, "expected a declaration, found {p.describe()}", "a file contains `vow`, `record`, `choice`, `pact`, `const` and `import` items")
+}
+vow lit_only(parts: List<StrTok>) -> Option<String> {
+    if parts.len() != 1 { return None }
+    when parts[0] { SLit(t) => Some(t.clone()), _ => None }
+}
+vow type_name(p: edit Parser) -> Result<String, Diag> {
+    let s = p.span()
+    let n = p.ident("a name")?
+    if !is_upper(n) { return err(s, "`{n}` must start with a capital letter") }
+    Ok(n)
+}
+vow fields(p: edit Parser) -> Result<List<FieldDecl>, Diag> {
+    var out: List<FieldDecl> = []
+    while !p.eat("\}") {
+        let n = p.ident("a field name")?
+        p.expect(":")?
+        out.push(FieldDecl { name: n, ty: p.type_expr()? })
+        if !p.eat(",") && !p.raw_nl() && !p.is("\}") {
+            return err(p.span(), "expected `,` or a new line between fields")
+        }
+    }
+    Ok(out)
+}
+vow func(p: edit Parser, given: FnKind) -> Result<FnDecl, Diag> {
+    let s = p.span()
+    let name = p.ident("a function name")?
+    if is_upper(name) { return err(s, "function names start with a lowercase letter") }
+    var bounds: List<Bound> = []
+    let generics = p.bounded(edit bounds)?
+    p.expect("(")?
+    let c = p.enter(true, false)
+    var params: List<Param> = []
+    var go = !p.is(")")
+    while go {
+        let ps = p.span()
+        let pn = p.ident("a parameter name")?
+        p.expect(":")?
+        let m = p.mode()
+        params.push(Param { name: pn, mode: m, ty: p.type_expr()?, span: ps })
+        go = p.more(")")
+    }
+    p.expect(")")?
+    p.restore(c)
+    var ret: Option<TypeExpr> = None
+    if p.eat("->") { ret = Some(p.type_expr()?) }
+    var effects: List<String> = []
+    var requires_: List<Expr> = []
+    var ensures_: List<Expr> = []
+    while true {
+        if p.kw("uses") {
+            var again = true
+            while again {
+                effects.push(p.effect()?)
+                again = p.eat(",")
+            }
+        } else if p.kw("expects") {
+            requires_.push(p.condition()?)
+        } else if p.kw("promises") {
+            ensures_.push(p.condition()?)
+        } else {
+            break
+        }
+    }
+    // A pact may give a function a default body.
+    let kind = if given == Required && p.is("\{") { Normal } else { given }
+    if kind == Required && requires_.len() + ensures_.len() > 0 {
+        return err(s, "only functions with a body can have `expects` and `promises`")
+    }
+    if kind == Extern { effects.push("Foreign") }
+    var body: Option<Block> = None
+    if kind == Normal { body = Some(p.block()?) }
+    Ok(FnDecl {
+        name: name, generics: generics, bounds: bounds, self_ty: None, params: params, ret: ret, effects: effects,
+        requires_: requires_, ensures_: ensures_, body: body, kind: kind, span: s
+    })
+}
+/// An expression followed by a block, so `Name \{` is not a struct literal.
+vow condition(p: edit Parser) -> Result<Expr, Diag> {
+    let c = p.enter(false, true)
+    let e = p.expr()?
+    p.restore(c)
+    Ok(e)
+}
+
+vow block(p: edit Parser) -> Result<Block, Diag> {
+    let s = p.expect("\{")?
+    let c = p.enter(false, false)
+    var stmts: List<Stmt> = []
+    var tail = false
+    while true {
+        while p.eat(";") { tail = false }
+        if p.eat("\}") { break }
+        if stmts.len() > 0 && !p.nl() && p.toks[p.pos - 1].tok != KP(";") {
+            return err_help(p.span(), "unexpected {p.describe()} after this statement", "put each statement on its own line; to continue an expression, end the line with its operator")
+        }
+        let st = p.stmt()?
+        tail = when st.kind { StExpr(_) => true, _ => false }
+        stmts.push(st)
+    }
+    let span = s.to(p.prev())
+    p.restore(c)
+    Ok(Block { stmts: stmts, tail: tail, span: span })
+}
+
+vow assign_op(p: Parser) -> Option<Option<Op>> {
+    when p.toks[p.pos].tok {
+        KP(q) => when q {
+            "=" => Some(None)
+            "+=" => Some(Some(Add))
+            "-=" => Some(Some(Sub))
+            "*=" => Some(Some(Mul))
+            "/=" => Some(Some(Div))
+            "%=" => Some(Some(Rem))
+            _ => None
+        }
+        _ => None
+    }
+}
+vow stmt(p: edit Parser) -> Result<Stmt, Diag> {
+    let s = p.span()
+    let mutable = p.is_kw("var")
+    let kind = if p.kw("let") || p.kw("var") {
+        let name = p.ident("a variable name")?
+        var ty: Option<TypeExpr> = None
+        if p.eat(":") { ty = Some(p.type_expr()?) }
+        p.expect("=")?
+        StLet(name, mutable, ty, p.expr()?)
+    } else if p.kw("while") {
+        let c = p.condition()?
+        StWhile(c, p.block()?)
+    } else if p.kw("for") {
+        var name = p.ident("a variable name")?
+        var index = ""
+        if p.eat(",") { index = replace(edit name, p.ident("a variable name")?) }
+        if !p.kw("in") { return err(p.span(), "expected `in`") }
+        let par = p.kw("parallel")
+        let m = p.mode()
+        let a = p.condition()?
+        if p.is("..") && index != "" { return err(p.span(), "a range has no separate index") }
+        if p.eat("..") {
+            let b = p.condition()?
+            StRange(name, a, b, p.block()?, par)
+        } else {
+            StEach(index, name, m, a, p.block()?, par)
+        }
+    } else {
+        let e = p.expr()?
+        when p.assign_op() {
+            Some(op) => {
+                p.bump()
+                StAssign(e, op, p.expr()?)
+            }
+            None => StExpr(e)
+        }
+    }
+    Ok(Stmt { kind: kind, span: s.to(p.prev()) })
+}
+
+record BinInfo { op: Op, prec: Int, tokens: Int }
+
+vow binop(p: Parser) -> Option<BinInfo> {
+    if p.nl() { return None }
+    when p.toks[p.pos].tok {
+        KP(q) => {
+            if q == ">" && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].tok == KP(">") && p.toks[p.pos + 1].span.start == p.span().end {
+                return Some(BinInfo { op: Shr, prec: 7, tokens: 2 })
+            }
+            when q {
+                "||" => bin_info(Or, 1)
+                "&&" => bin_info(And, 2)
+                "==" => bin_info(Eq, 3)
+                "!=" => bin_info(Ne, 3)
+                "<" => bin_info(Lt, 3)
+                "<=" => bin_info(Le, 3)
+                ">" => bin_info(Gt, 3)
+                ">=" => bin_info(Ge, 3)
+                "|" => bin_info(BitOr, 4)
+                "^" => bin_info(BitXor, 5)
+                "&" => bin_info(BitAnd, 6)
+                "<<" => bin_info(Shl, 7)
+                "+" => bin_info(Add, 8)
+                "-" => bin_info(Sub, 8)
+                "+%" => bin_info(WAdd, 8)
+                "-%" => bin_info(WSub, 8)
+                "*" => bin_info(Mul, 9)
+                "/" => bin_info(Div, 9)
+                "%" => bin_info(Rem, 9)
+                "*%" => bin_info(WMul, 9)
+                _ => None
+            }
+        }
+        _ => None
+    }
+}
+vow bin_info(op: Op, prec: Int) -> Option<BinInfo> { Some(BinInfo { op: op, prec: prec, tokens: 1 }) }
+
+vow expr(p: edit Parser) -> Result<Expr, Diag> { p.binary(1) }
+
+vow binary(p: edit Parser, least: Int) -> Result<Expr, Diag> {
+    var l = p.unary()?
+    while true {
+        let o = when p.binop() { Some(o) => o, None => break }
+        if o.prec < least { break }
+        for i in 0..o.tokens { p.bump() }
+        let r = p.binary(o.prec + 1)?
+        if o.prec == 3 {
+            when p.binop() {
+                Some(n) => { if n.prec == 3 { return err_help(p.span(), "comparisons cannot be chained", "combine them with `&&`") } }
+                None => {}
+            }
+        }
+        let span = l.span.to(r.span)
+        l = Expr { kind: EBin(o.op, box(l), box(r)), span: span }
+    }
+    Ok(l)
+}
+vow unary(p: edit Parser) -> Result<Expr, Diag> {
+    let s = p.span()
+    let sign = when p.toks[p.pos].tok {
+        KP(q) => if q == "-" || q == "!" || q == "~" || q == "*" { q[0] } else { 0 }
+        _ => 0
+    }
+    if sign == 0 {
+        let e = p.postfix()?
+        return p.casts(e)
+    }
+    p.bump()
+    let number = when p.toks[p.pos].tok { KInt(_) => true, KFloat(_) => true, _ => false }
+    // `-1 as U8` converts minus one, so a sign belongs to its literal.
+    if sign == '-' && number {
+        let e = p.postfix()?
+        let span = s.to(e.span)
+        return p.casts(Expr { kind: ENeg(box(e)), span: span })
+    }
+    let e = p.unary()?
+    let span = s.to(e.span)
+    let b = box(e)
+    let kind = when sign {
+        '-' => ENeg(b)
+        '!' => ENot(b)
+        '~' => EBitNot(b)
+        _ => EDeref(b)
+    }
+    Ok(Expr { kind: kind, span: span })
+}
+vow casts(p: edit Parser, first: take Expr) -> Result<Expr, Diag> {
+    var e = first
+    while p.is_kw("as") && !p.nl() {
+        p.bump()
+        let wrap = p.eat("%")
+        let t = p.type_expr()?
+        let span = e.span.to(t.span)
+        e = Expr { kind: ECast(box(e), t, wrap), span: span }
+    }
+    Ok(e)
+}
+/// Arguments after `(`, added to `out`.
+vow args_into(p: edit Parser, out: edit List<Arg>) -> Result<Unit, Diag> {
+    let c = p.enter(true, false)
+    var go = !p.is(")")
+    while go {
+        let m = p.mode()
+        out.push(Arg { mode: m, expr: p.expr()? })
+        go = p.more(")")
+    }
+    p.expect(")")?
+    p.restore(c)
+    Ok(unit())
+}
+vow postfix(p: edit Parser) -> Result<Expr, Diag> {
+    var e = p.primary()?
+    while true {
+        let s = e.span
+        var kind = EBreak
+        if p.eat(".") {
+            let n = p.ident("a field or function name")?
+            if p.is("(") && !p.nl() {
+                p.bump()
+                var list = [Arg { mode: Borrow, expr: e }]
+                p.args_into(edit list)?
+                kind = EMethod(n, list)
+            } else {
+                kind = EField(box(e), n)
+            }
+        } else if p.nl() {
+            break
+        } else if p.eat("[") {
+            let c = p.enter(true, false)
+            let i = p.expr()?
+            p.expect("]")?
+            p.restore(c)
+            kind = EIndex(box(e), box(i))
+        } else if p.eat("(") {
+            var list: List<Arg> = []
+            p.args_into(edit list)?
+            kind = EApply(box(e), list)
+        } else if p.eat("?") {
+            kind = ETry(box(e))
+        } else {
+            break
+        }
+        e = Expr { kind: kind, span: s.to(p.prev()) }
+    }
+    Ok(e)
+}
+vow if_expr(p: edit Parser) -> Result<Expr, Diag> {
+    let s = p.prev()
+    let c = p.condition()?
+    let t = p.block()?
+    var other: Option<Box<Expr>> = None
+    if p.kw("else") {
+        if p.kw("if") {
+            other = Some(box(p.if_expr()?))
+        } else {
+            let b = p.block()?
+            let span = b.span
+            other = Some(box(Expr { kind: EBlock(b), span: span }))
+        }
+    }
+    Ok(Expr { kind: EIf(box(c), t, other), span: s.to(p.prev()) })
+}
+vow str_parts(parts: List<StrTok>) -> Result<Ex, Diag> {
+    var out: List<Part> = []
+    for part in parts {
+        when part {
+            SLit(t) => out.push(PartLit(t.clone()))
+            SCode(toks) => {
+                var sub = Parser { toks: toks.clone(), pos: 0, free: true, no_struct: false }
+                let e = sub.expr()?
+                if !sub.at_end() { return err(sub.span(), "unexpected text in this interpolation") }
+                out.push(PartExpr(e))
+            }
+        }
+    }
+    Ok(EStr(out))
+}
+/// `x += 1` where an expression belongs is short for a one-statement block.
+vow as_expr(st: take Stmt) -> Expr {
+    let span = st.span
+    let plain = when st.kind { StExpr(e) => Some(e.clone()), _ => None }
+    when take plain {
+        Some(e) => e
+        None => Expr { kind: EBlock(Block { stmts: [st], tail: false, span: span }), span: span }
+    }
+}
+/// A closure; its parameters start with `|`, or are empty as `||`.
+vow closure_expr(p: edit Parser) -> Result<Ex, Diag> {
+    var ps: List<CParam> = []
+    if !p.eat("||") {
+        p.bump()
+        let c = p.enter(true, false)
+        var go = !p.is("|")
+        while go {
+            let span = p.span()
+            let name = p.ident("a parameter name")?
+            var mode = Borrow
+            var ty: Option<TypeExpr> = None
+            if p.eat(":") {
+                mode = p.mode()
+                ty = Some(p.type_expr()?)
+            }
+            ps.push(CParam { name: name, mode: mode, ty: ty, span: span })
+            go = p.more("|")
+        }
+        p.expect("|")?
+        p.restore(c)
+    }
+    let ret = if p.eat("->") { Some(p.type_expr()?) } else { None }
+    Ok(EClosure(ps, ret, box(as_expr(p.stmt()?))))
+}
+vow match_arms(p: edit Parser) -> Result<List<Arm>, Diag> {
+    p.expect("\{")?
+    let c = p.enter(false, false)
+    var arms: List<Arm> = []
+    while !p.eat("\}") {
+        let pat = p.pattern()?
+        p.expect("=>")?
+        let st = p.stmt()?
+        arms.push(Arm { pat: pat, body: as_expr(st) })
+        if !p.eat(",") && !p.nl() && !p.is("\}") {
+            return err(p.span(), "expected `,` or a new line between match arms")
+        }
+    }
+    p.restore(c)
+    Ok(arms)
+}
+vow primary(p: edit Parser) -> Result<Expr, Diag> {
+    let s = p.span()
+    let tok = p.toks[p.pos].tok.clone()
+    let kind = when take tok {
+        KInt(v) => {
+            p.bump()
+            EInt(v)
+        }
+        KFloat(t) => {
+            p.bump()
+            EFloat(t)
+        }
+        KByte(b) => {
+            p.bump()
+            EByte(b)
+        }
+        KStr(parts) => {
+            p.bump()
+            str_parts(parts)?
+        }
+        KIdent(w) => return p.word(w, s)
+        KP(q) => when q {
+            "(" => {
+                p.bump()
+                let c = p.enter(true, false)
+                var e = p.expr()?
+                p.expect(")")?
+                p.restore(c)
+                e.span = s.to(p.prev())
+                return Ok(e)
+            }
+            "[" => {
+                p.bump()
+                let c = p.enter(true, false)
+                var xs: List<Expr> = []
+                var go = !p.is("]")
+                while go {
+                    xs.push(p.expr()?)
+                    go = p.more("]")
+                }
+                p.expect("]")?
+                p.restore(c)
+                EList(xs)
+            }
+            "\{" => EBlock(p.block()?)
+            "|" => p.closure_expr()?
+            "||" => p.closure_expr()?
+            _ => return err(s, "expected an expression, found {p.describe()}")
+        }
+        KEof => return err(s, "expected an expression, found {p.describe()}")
+    }
+    Ok(Expr { kind: kind, span: s.to(p.prev()) })
+}
+/// An expression that starts with a word.
+vow word(p: edit Parser, w: String, s: Span) -> Result<Expr, Diag> {
+    if p.kw("if") { return p.if_expr() }
+    let kind = if p.kw("true") {
+        EBool(true)
+    } else if p.kw("false") {
+        EBool(false)
+    } else if p.kw("when") {
+        let m = p.mode()
+        let e = p.condition()?
+        EMatch(m, box(e), p.match_arms()?)
+    } else if p.kw("return") {
+        if p.nl() || p.is("\}") || p.is(";") || p.is(",") { EReturn(None) } else { EReturn(Some(box(p.expr()?))) }
+    } else if p.kw("spawn") {
+        ESpawn(box(p.postfix()?))
+    } else if p.kw("break") {
+        EBreak
+    } else if p.kw("continue") {
+        EContinue
+    } else {
+        let n = p.ident("an expression")?
+        if p.is("(") && !p.nl() {
+            p.bump()
+            var list: List<Arg> = []
+            p.args_into(edit list)?
+            ECall(n, list)
+        } else if p.is("\{") && is_upper(n) && !p.no_struct {
+            p.bump()
+            let c = p.enter(true, false)
+            var names: List<String> = []
+            var values: List<Arg> = []
+            var go = !p.is("\}")
+            while go {
+                names.push(p.ident("a field name")?)
+                p.expect(":")?
+                values.push(Arg { mode: Borrow, expr: p.expr()? })
+                go = p.more("\}")
+            }
+            p.expect("\}")?
+            p.restore(c)
+            EStruct(n, names, values)
+        } else {
+            EName(n)
+        }
+    }
+    Ok(Expr { kind: kind, span: s.to(p.prev()) })
+}
+vow num(v: U64) -> Num { Num { neg: false, mag: v } }
+vow negate(n: Num) -> Num { Num { neg: !n.neg && n.mag > 0, mag: n.mag } }
+
+vow pattern(p: edit Parser) -> Result<Pat, Diag> {
+    let s = p.span()
+    let neg = p.eat("-")
+    let tok = p.toks[p.pos].tok.clone()
+    p.bump()
+    let kind = when take tok {
+        KInt(v) => PInt(if neg { negate(num(v)) } else { num(v) })
+        _ => {
+            if neg { return err(s, "expected a number") }
+            return p.other_pattern(s)
+        }
+    }
+    Ok(Pat { kind: kind, span: s.to(p.prev()) })
+}
+/// Patterns other than integers; the first token is already consumed.
+vow other_pattern(p: edit Parser, s: Span) -> Result<Pat, Diag> {
+    let tok = p.toks[p.pos - 1].tok.clone()
+    let kind = when take tok {
+        KByte(b) => PInt(num(b as U64))
+        KStr(parts) => when lit_only(parts) {
+            Some(t) => PStr(t)
+            None => return err(s, "a pattern cannot contain interpolation")
+        }
+        KIdent(w) => {
+            if w == "_" {
+                PWild
+            } else if w == "true" || w == "false" {
+                PBool(w == "true")
+            } else if is_reserved(w) {
+                return err(s, "expected a pattern")
+            } else if is_upper(w) {
+                var sub: List<Pat> = []
+                if p.eat("(") {
+                    let c = p.enter(true, false)
+                    var go = !p.is(")")
+                    while go {
+                        sub.push(p.pattern()?)
+                        go = p.more(")")
+                    }
+                    p.expect(")")?
+                    p.restore(c)
+                }
+                PVariant(w, sub)
+            } else {
+                PBind(w)
+            }
+        }
+        _ => return err(s, "expected a pattern")
+    }
+    Ok(Pat { kind: kind, span: s.to(p.prev()) })
+}

@@ -1,0 +1,4 @@
+// error: expected `vow(edit Int)`
+vow go(f: take vow(edit Int)) {}
+vow main() { let f = |x: Int| {}
+ go(f) }

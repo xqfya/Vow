@@ -1,0 +1,30 @@
+const BIG: U64 = 0xcbf29ce484222325
+const LIMIT: Int = 1_000
+
+vow fnv(s: String) -> U64 {
+    var h = BIG
+    for i in 0..s.len() { h = (h ^ (s[i] as U64)) *% 1099511628211 }
+    h
+}
+vow count(calls: edit Int) -> Int { calls += 1
+    calls }
+
+vow main() uses Console {
+    print("{fnv("hello")} {LIMIT}")
+    print("{7 / -2} {-7 % 3} {1 << 10} {-16 >> 2} {6 & 3 | 8} {5 ^ 1}")
+    print("{1.0 / 3.0} {2.0} {1e100} {0.1 + 0.2} {-0.5}")
+    let x: U8 = 250
+    print("{x +% 10} {300 as% U8} {-1 as% U32} {x as Int + 10} {3.99 as Int} {true as Int} {~x}")
+    print("{-9223372036854775807 - 1} {0xffff_ffff}")
+    print("{2 + 3 * 4 - 1} {(2 + 3) * 4} {1 < 2 && !(3 < 2)} {'a'} {0b101}")
+    var n = 0
+    // Arguments are evaluated strictly left to right.
+    print("{count(edit n) * 100 + count(edit n) * 10 + count(edit n)}")
+    print("{n} {n + count(edit n)}")
+    if false && count(edit n) > 0 {}
+    if true || count(edit n) > 0 {}
+    print("{n} {abs(-3)} {abs(-2.5)} {min(3, 2)} {max("a", "b")} {sqrt(2.0)}")
+    let f: Float = 3
+    print("{f} {parse_int("-9223372036854775808")} {parse_int("9223372036854775807")} {parse_int("9223372036854775808")} {parse_int("-")} {parse_int("")} {parse_int("12a")}")
+    print("{parse_float("2.5e3")} {parse_float("x")}")
+}

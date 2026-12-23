@@ -1,0 +1,4 @@
+// error: needs a type that keeps `Shape`
+pact Shape { vow area(s: Self) -> Int }
+vow f<T: Shape>(x: T) -> Int { x.area() }
+vow main() { f(1) }

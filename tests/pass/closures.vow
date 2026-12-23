@@ -1,0 +1,87 @@
+record Button { label: String, click: vow(Int) -> String }
+record Node { value: Int, visit: Option<vow(Int) -> Int> }
+
+vow twice(f: vow(Int) -> Int, x: Int) -> Int { f(f(x)) }
+vow double(x: Int) -> Int { x * 2 }
+vow adder(n: Int) -> vow(Int) -> Int { |x| x + n }
+vow greeter(name: take String) -> (vow(String) -> String) { |hi| "{hi}, {name}!" }
+vow run(f: take vow(String) uses Console, s: String) uses Console { f(s) }
+vow repeat(n: Int, f: edit vow(Int)) { for i in 0..n { f(i) } }
+vow forward(f: edit vow(Int)) {
+    repeat(2, edit f)
+    repeat(2, edit |i| f(i + 10))
+}
+vow both(f: vow() -> Int, g: vow() -> Int) -> Int { f() * 100 + g() }
+vow change(f: vow(edit List<Int>), xs: edit List<Int>) { f(edit xs) }
+vow find_first(xs: List<Int>, f: vow(Int) -> Option<Int>) -> Option<Int> {
+    for x in xs { when f(x) { Some(y) => return Some(y), None => {} } }
+    None
+}
+vow half(x: Int) -> Option<Int> { if x % 2 == 0 { Some(x / 2) } else { None } }
+vow counted(f: vow(Int) -> Int) -> Int uses Thread {
+    let t = spawn work(|x| x * 3, 14)
+    t.wait() + f(1)
+}
+vow work(f: vow(Int) -> Int, x: Int) -> Int { f(x) }
+
+vow main() uses Console, Thread {
+    // Reading and changing what is around them
+    let xs = [5, 3, 8, 1]
+    let limit = 4
+    print("{xs.map(|x| x * 2)} {xs.filter(|x| x > limit)} {xs.any(|x| x == 8)} {xs.all(|x| x > 1)}")
+    var total = 0
+    var seen: List<String> = []
+    xs.each(edit |x| total += x)
+    xs.each(edit |x| {
+        if x == 3 { return }
+        seen.push("n{x}")
+    })
+    print("{total} {seen} {xs.fold(0, |a, x| a + x)} {xs.position(|x| x == 8)}")
+    print(xs.fold("", |a: take String, x| "{a}{x}"))
+    forward(edit |i| total += i)
+    print("{total}")
+    let one = "left"
+    let two = "right!"
+    print("{both(|| one.len(), || two.len())}")
+
+    // Kept, returned and stored functions own what they use
+    let add5 = adder(5)
+    let name = "Vow{1}"
+    let greet = greeter(name)
+    print("{twice(add5, 1)} {adder(1)(2)} {greet("Hi")} {greet("Bye")}")
+    let shown = "copy {2}"
+    let b = Button { label: "ok", click: |n| "{shown} {n}" }
+    print("{b.click(3)} {(b.click)(4)} {b.label}")
+    var all: List<vow(Int) -> Int> = [add5, |x| x * x]
+    all.push(double)
+    for f in all { print("{f(7)}") }
+    print("{all.map(|f| f(2))}")
+    let n = Node { value: 1, visit: Some(|x| x + 1) }
+    when n.visit { Some(f) => print("{f(n.value)}"), None => {} }
+
+    // Named functions, effects, nesting, early return
+    print("{xs.map(double)} {twice(double, 3)} {xs.map(abs)}")
+    ["a", "b"].each(edit print)
+    run(|s| print("ran {s}"), "it")
+    let say = |s: String| print("said {s}")
+    say("hello")
+    ["c"].each(edit |s| say(s))
+    let table = [1, 2].map(|x| [10, 20].map(|y| x * y + limit))
+    print("{table}")
+    var ys = [1]
+    change(|l| l.push(9), edit ys)
+    print("{ys} {find_first([3, 6], |x| Some(half(x)? + 1))} {counted(double)}")
+    var hits = 0
+    for i in 0..3 { repeat(i, edit |k| { for j in 0..2 { if j == 1 { continue }
+        hits += k + 1 } }) }
+    print("{hits}")
+    var words = ["pear", "fig", "banana", "kiwi"]
+    words.sort_by(|a, b| a.len() < b.len() || (a.len() == b.len() && a < b))
+    print("{words}")
+    print("{filled(1000, 1).parallel_map(|x| "{x + limit}").filter(|s| s != "5").len()}")
+    print("{Some("opt{1}").map(|s| s.len())}")
+    var grid = filled(50, 0)
+    let shift = |x: Int| x + limit
+    for i, g in parallel edit grid { g = shift(i) + [i].fold(0, |a, x| a + x) }
+    print("{grid[49]}")
+}

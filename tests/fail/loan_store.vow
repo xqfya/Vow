@@ -1,0 +1,3 @@
+// error: can only be called or passed on
+vow go(f: edit vow()) { let g = f }
+vow main() { go(edit || {}) }

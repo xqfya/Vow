@@ -1,0 +1,2 @@
+// error: uses Console, but `main`
+vow main() uses Thread { spawn print("x") }

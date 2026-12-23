@@ -1,0 +1,4 @@
+// error: only borrowed
+vow eat(s: take String) {}
+vow f(s: String) { eat(s) }
+vow main() { f("a") }

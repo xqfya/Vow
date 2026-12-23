@@ -1,0 +1,2 @@
+// error: cannot leave a parallel loop
+vow main() uses Thread { for i in parallel 0..9 { while true { return } } }

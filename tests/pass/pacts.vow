@@ -1,0 +1,61 @@
+pact Shape {
+    vow area(shape: Self) -> Float
+    vow name(shape: Self) -> String { "shape" }
+    vow describe(shape: Self) -> String { "{shape.name()} of {shape.area()}" }
+    vow grow(shape: edit Self, by: Float)
+    vow bigger(shape: Self, other: Self) -> Self {
+        if shape.area() < other.area() { other.clone() } else { shape.clone() }
+    }
+}
+record Circle { r: Float }
+record Square { side: Float, tag: String }
+Circle keeps Shape {
+    vow area(shape: Circle) -> Float { shape.r * shape.r * 3.0 }
+    vow name(shape: Self) -> String { "circle" }
+    vow grow(c: edit Circle, by: Float) { c.r += by }
+}
+Square keeps Shape {
+    vow area(shape: Self) -> Float { shape.side * shape.side }
+    vow grow(shape: edit Self, by: Float) {
+        let old: Self = shape.clone()
+        shape.side = old.side + by
+    }
+}
+List<T: Shape> keeps Shape {
+    vow area(shape: List<T>) -> Float { shape.fold(0.0, |a, s| a + s.area()) }
+    vow grow(shape: edit List<T>, by: Float) { for s in edit shape { s.grow(by) } }
+}
+vow total<T: Shape>(xs: List<T>) -> Float {
+    var t = 0.0
+    for x in xs { t += x.area() }
+    t
+}
+vow largest<T: Shape + Ordered>(xs: List<T>) -> T
+    expects xs.len() > 0
+{
+    var best = 0
+    for i in 1..xs.len() { if xs[i] > xs[best] { best = i } }
+    xs[best].describe()
+    xs[best].clone()
+}
+Square keeps Ordered {
+    vow compare(a: Square, b: Square) -> Int { a.side.compare(b.side) }
+}
+/// Copyable, and ordered backwards.
+record Rank { n: Int }
+Rank keeps Ordered { vow compare(a: Rank, b: Rank) -> Int { b.n.compare(a.n) } }
+
+vow main() uses Console {
+    var c = Circle { r: 1.0 }
+    let s = Square { side: 3.0, tag: "t{1}" }
+    c.grow(1.0)
+    print("{c.describe()} / {s.describe()}")
+    print("{total([c, Circle { r: 1.0 }])} {s.bigger(Square { side: 4.0, tag: "big" })}")
+    var many = [Square { side: 2.0, tag: "a" }, s.clone(), Square { side: 1.0, tag: "c" }]
+    print("{largest(many).tag} {many.describe()}")
+    many.grow(1.0)
+    many.sort()
+    print("{many.map(|m| m.side)} {many.is_sorted()} {[many.clone()].area()}")
+    print("{s < many[0]} {s >= s} {max(Rank { n: 1 }, Rank { n: 2 })} {Rank { n: 5 } < Rank { n: 4 }}")
+    print("{[1, 2] < [1, 3]} {[[2], [1, 5]].is_sorted()} {["b", "a"] > ["b"]} {(3).compare(4)}")
+}

@@ -1,0 +1,16 @@
+vow main() uses Console {
+    let n = 50000000
+    var prime = filled(n + 1, true)
+    var i = 2
+    while i * i <= n {
+        if prime[i] {
+            var j = i * i
+            while j <= n { prime[j] = false
+                j += i }
+        }
+        i += 1
+    }
+    var count = 0
+    for k in 2..n + 1 { if prime[k] { count += 1 } }
+    print("{count}")
+}

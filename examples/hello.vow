@@ -1,0 +1,7 @@
+vow greet(name: String) uses Console {
+    print("Hello, {name}")
+}
+
+vow main() uses Console {
+    greet("world")
+}

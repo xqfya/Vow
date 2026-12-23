@@ -1,0 +1,2 @@
+// error: uses Console, but `main`
+vow main() { [1].each(edit |x| print("{x}")) }

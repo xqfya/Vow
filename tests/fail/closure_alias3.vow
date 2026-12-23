@@ -1,0 +1,5 @@
+// error: changed and used by the same call
+vow go(xs: edit List<Int>, f: vow() -> Int) { xs.clear()
+ f() }
+vow main() { var xs = [1]
+ go(edit xs, || xs[0]) }

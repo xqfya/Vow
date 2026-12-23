@@ -1,0 +1,108 @@
+record Job { id: Int, text: String }
+
+vow fib(n: Int) -> Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+vow shout(s: String, extra: take List<String>) -> String { "{s}! {extra}" }
+vow quiet(s: String) {}
+
+vow produce(out: Channel<Job>, from: Int, count: Int) uses Thread {
+    for i in from..from + count { out.send(Job { id: i, text: "job {i}" }) }
+}
+vow consume(jobs: Channel<Job>, results: Channel<Int>) uses Thread {
+    while true {
+        when jobs.receive() {
+            Some(j) => results.send(j.id + j.text.len())
+            None => break
+        }
+    }
+}
+vow early(n: Int) -> Option<Int> uses Thread {
+    let t = spawn shout("dropped {n}", [])
+    if n > 0 { None } else { Some(t.wait().len()) }
+}
+vow split_sum(xs: List<Int>) -> Int uses Thread {
+    let parts = 7
+    var sums = filled(parts, 0)
+    for k, s in parallel edit sums {
+        var i = k
+        while i < xs.len() {
+            s += xs[i]
+            i += parts
+        }
+    }
+    var total = 0
+    for s in sums { total += s }
+    total
+}
+
+vow main() uses Console, Thread, Clock {
+    // Tasks
+    let a = spawn fib(20)
+    let name = "hello {1}"
+    let b = spawn shout(name, ["x{1}", "y"])
+    print("{a.wait()} {b.wait()}")
+    spawn quiet("waited for when dropped {1}")
+    print("{early(0)} {early(1)}")
+    var tasks: List<Task<Int>> = []
+    for i in 0..20 { tasks.push(spawn fib(i)) }
+    var out: List<Int> = []
+    while true { when tasks.pop() { Some(t) => out.push(t.wait()), None => break } }
+    print("{out}")
+    let unused = [spawn fib(5), spawn fib(6)]
+    let nested: Task<Task<String>> = spawn again("deep {1}")
+    print(nested.wait().wait())
+
+    // Parallel loops: own item only, everything else is read-only
+    var words: List<String> = []
+    for i in 0..5000 { words.push("w{i}") }
+    let suffix = "-{words.len()}"
+    for i, w in parallel edit words {
+        if i % 3 == 0 { continue }
+        let copy = w.clone()
+        w += suffix
+        assert(w.len() == copy.len() + suffix.len(), "own copy")
+    }
+    print("{words[0]} {words[1]} {words[4999]} {words.len()}")
+    print("{split_sum(filled(100000, 3))}")
+    var grid = filled(40, filled(50, 0))
+    for y, row in parallel edit grid { for x, cell in parallel edit row { cell = y * x } }
+    print("{grid[39][49]} {grid[7][6]}")
+    var empty: List<Int> = []
+    for e in parallel edit empty { e = 1 }
+    for i in parallel 5..2 { panic("empty range") }
+
+    // Channels: 4 producers, 3 consumers, small buffers
+    let jobs: Channel<Job> = channel(3)
+    let results: Channel<Int> = channel(100000)
+    var workers: List<Task<Unit>> = []
+    for i in 0..3 { workers.push(spawn consume(jobs.clone(), results.clone())) }
+    var senders: List<Task<Unit>> = []
+    for i in 0..4 { senders.push(spawn produce(jobs.clone(), i * 1000, 1000)) }
+    senders.clear()
+    jobs.close()
+    workers.clear()
+    results.close()
+    var sum = 0
+    var count = 0
+    while true {
+        when results.receive() {
+            Some(n) => { sum += n
+                count += 1 }
+            None => break
+        }
+    }
+    print("{count} {sum}")
+
+    // From inside a parallel loop, and values left in a dropped channel
+    let hits: Channel<Int> = channel(1000)
+    for i in parallel 0..1000 { hits.send(i) }
+    hits.close()
+    var h = 0
+    while true { when hits.receive() { Some(n) => h += n, None => break } }
+    print("{h}")
+    let left: Channel<String> = channel(10)
+    left.send("never read {1}")
+    print("{left} {left == left.clone()} {thread_count() > 0}")
+    sleep(1)
+    for i, c in ["a", "b"] { print("{i}{c}") }
+}
+vow again(s: take String) -> Task<String> uses Thread { spawn shout(s, []) }

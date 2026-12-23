@@ -1,0 +1,5 @@
+// error: in use by an enclosing
+vow main() uses Console { var o = Some("a{1}")
+ when o { Some(s) => { o = None
+ print(s) }
+ None => {} } }

@@ -1,0 +1,4 @@
+// error: may only read it
+vow main() uses Thread { var n = 0
+ [1, 2].parallel_map(|x| { n += x
+ x }) }

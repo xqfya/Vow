@@ -1,0 +1,4 @@
+// error: uses Console, but `main`
+vow go(f: vow()) { f() }
+vow main() { let f = || print("x")
+ go(f) }

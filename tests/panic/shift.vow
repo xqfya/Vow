@@ -1,0 +1,3 @@
+// panic: shift amount
+vow main() { let n = 64
+ let y = 1 << n }

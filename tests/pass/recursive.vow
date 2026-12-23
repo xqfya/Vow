@@ -1,0 +1,35 @@
+// Every one of these has a finite size, because each cycle passes a pointer.
+record Expr { kind: Kind, line: Int }
+choice Kind { Num(Int), Add(Box<Expr>, Box<Expr>), If(Box<Expr>, Option<Box<Expr>>), Many(Block) }
+record Block { items: List<Expr>, last: Option<Box<Block>> }
+
+vow sum(e: Expr) -> Int {
+    when e.kind {
+        Num(n) => n
+        Add(a, b) => sum(*a) + sum(*b)
+        If(a, b) => sum(*a) + when b { Some(x) => sum(*x), None => 0 }
+        Many(b) => {
+            var t = 0
+            for x in b.items { t += sum(x) }
+            t
+        }
+    }
+}
+vow num(n: Int) -> Expr { Expr { kind: Num(n), line: n } }
+vow wrap(k: take Kind) -> Expr { Expr { kind: k, line: 0 } }
+
+vow main() uses Console {
+    let e = wrap(Many(Block { items: [num(1), wrap(Add(box(num(2)), box(num(3)))), wrap(If(box(num(4)), Some(box(num(5)))))], last: None }))
+    print("{sum(e)} {sum(e.clone()) == sum(e)} {e == e.clone()}")
+    print("{e} {nested()}")
+}
+
+// Used by value inside its own cycle, reached through a list first.
+choice Tok { Word(String), Nested(List<Token>) }
+record Token { tok: Tok, at: Int }
+vow words(ts: List<Token>) -> Int {
+    var n = 0
+    for t in ts { n += when t.tok { Word(_) => 1, Nested(inner) => words(inner) } }
+    n
+}
+vow nested() -> Int { words([Token { tok: Nested([Token { tok: Word("a"), at: 1 }, Token { tok: Word("b"), at: 2 }]), at: 0 }]) }

@@ -1,0 +1,47 @@
+// SHA-1, which Mojang and Modrinth list for every file. It catches damaged
+// downloads; HTTPS is what makes sure of who sent them.
+
+vow rotate(x: U32, by: Int) -> U32 { x << by | x >> (32 - by) }
+
+vow sha1(text: String) -> String {
+    var h: List<U32> = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    let full = text.len() / 64
+    var w: List<U32> = filled(80, 0)
+    for b in 0..full { sha1_block(edit h, edit w, text, b * 64) }
+    // The rest, a 1 bit, zeros, and the length in bits.
+    var tail = text.slice(full * 64, text.len())
+    tail.push(0x80)
+    while tail.len() % 64 != 56 { tail.push(0) }
+    let bits = (text.len() as U64) * 8
+    for i in 0..8 { tail.push((bits >> (56 - i * 8) & 255) as U8) }
+    for b in 0..tail.len() / 64 { sha1_block(edit h, edit w, tail, b * 64) }
+    var out = ""
+    for x in h { for i in 0..8 { out.push("0123456789abcdef"[(x >> (28 - i * 4) & 15) as Int]) } }
+    out
+}
+vow sha1_block(h: edit List<U32>, w: edit List<U32>, s: String, at: Int) {
+    for i in 0..16 {
+        let p = at + i * 4
+        w[i] = (s[p] as U32) << 24 | (s[p + 1] as U32) << 16 | (s[p + 2] as U32) << 8 | (s[p + 3] as U32)
+    }
+    for i in 16..80 { w[i] = rotate(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1) }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    for i in 0..80 {
+        let f = if i < 20 { (b & c | ~b & d) +% 0x5A827999 } else if i < 40 { (b ^ c ^ d) +% 0x6ED9EBA1 } else if i < 60 { (b & c | b & d | c & d) +% 0x8F1BBCDC } else { (b ^ c ^ d) +% 0xCA62C1D6 }
+        let t = rotate(a, 5) +% f +% e +% w[i]
+        e = d
+        d = c
+        c = rotate(b, 30)
+        b = a
+        a = t
+    }
+    h[0] = h[0] +% a
+    h[1] = h[1] +% b
+    h[2] = h[2] +% c
+    h[3] = h[3] +% d
+    h[4] = h[4] +% e
+}

@@ -1,0 +1,141 @@
+// The syntax tree. Variant prefixes keep names unique across enums:
+// E expression, St statement, P pattern, I item.
+
+import "lexer.vow"
+
+/// A function type is named by its signature: `vow:` + one letter per parameter
+/// (b, m or o for its mode) + `:` + effects. Its last argument is the result.
+record TypeExpr { name: String, args: List<TypeExpr>, span: Span }
+
+choice Mode {
+    /// Read-only access; the default.
+    Borrow
+    /// Exclusive, mutable access.
+    Mut
+    /// Ownership is transferred.
+    Own
+}
+
+choice Op {
+    Add, Sub, Mul, Div, Rem
+    WAdd, WSub, WMul
+    And, Or, BitAnd, BitOr, BitXor, Shl, Shr
+    Eq, Ne, Lt, Le, Gt, Ge
+}
+
+/// An integer of either sign, wide enough for every integer type.
+record Num { neg: Bool, mag: U64 }
+
+record Expr { kind: Ex, span: Span }
+record Arg { mode: Mode, expr: Expr }
+record Arm { pat: Pat, body: Expr }
+choice Part { PartLit(String), PartExpr(Expr) }
+
+choice Ex {
+    EInt(U64)
+    EFloat(String)
+    EByte(U8)
+    EBool(Bool)
+    EStr(List<Part>)
+    EName(String)
+    ENeg(Box<Expr>)
+    ENot(Box<Expr>)
+    EBitNot(Box<Expr>)
+    EDeref(Box<Expr>)
+    EBin(Op, Box<Expr>, Box<Expr>)
+    ECall(String, List<Arg>)
+    /// The receiver is the first argument.
+    EMethod(String, List<Arg>)
+    /// Calls the function an expression evaluates to.
+    EApply(Box<Expr>, List<Arg>)
+    /// `|x, y| body`, with an optional result type.
+    EClosure(List<CParam>, Option<TypeExpr>, Box<Expr>)
+    EField(Box<Expr>, String)
+    EIndex(Box<Expr>, Box<Expr>)
+    /// Field names, then their values in the same order.
+    EStruct(String, List<String>, List<Arg>)
+    EList(List<Expr>)
+    EIf(Box<Expr>, Block, Option<Box<Expr>>)
+    EMatch(Mode, Box<Expr>, List<Arm>)
+    EBlock(Block)
+    /// The flag marks a wrapping cast, `as%`.
+    ECast(Box<Expr>, TypeExpr, Bool)
+    ETry(Box<Expr>)
+    /// Runs a call on its own thread.
+    ESpawn(Box<Expr>)
+    EReturn(Option<Box<Expr>>)
+    EBreak
+    EContinue
+}
+
+/// A closure parameter; without a type, the mode is unknown too.
+record CParam { name: String, mode: Mode, ty: Option<TypeExpr>, span: Span }
+
+record Pat { kind: Pk, span: Span }
+choice Pk {
+    PWild
+    PBind(String)
+    PVariant(String, List<Pat>)
+    PInt(Num)
+    PBool(Bool)
+    PStr(String)
+}
+
+/// `tail`: the last statement is an expression giving the block its value.
+record Block { stmts: List<Stmt>, tail: Bool, span: Span }
+record Stmt { kind: St, span: Span }
+choice St {
+    /// Name, mutable, type, value.
+    StLet(String, Bool, Option<TypeExpr>, Expr)
+    StAssign(Expr, Option<Op>, Expr)
+    StWhile(Expr, Block)
+    /// The flag marks a parallel loop.
+    StRange(String, Expr, Expr, Block, Bool)
+    /// Index variable or "", item variable, mode, list, body, parallel.
+    StEach(String, String, Mode, Expr, Block, Bool)
+    StExpr(Expr)
+}
+
+choice FnKind {
+    Normal, Builtin, Extern
+    /// Declared by a pact, without a body.
+    Required
+}
+/// `T: Pact`.
+record Bound { param: String, pact_: String, span: Span }
+
+record Param { name: String, mode: Mode, ty: TypeExpr, span: Span }
+record FnDecl {
+    name: String
+    generics: List<String>
+    bounds: List<Bound>
+    /// What `Self` means, inside `Type keeps Pact`.
+    self_ty: Option<TypeExpr>
+    params: List<Param>
+    ret: Option<TypeExpr>
+    effects: List<String>
+    requires_: List<Expr>
+    ensures_: List<Expr>
+    body: Option<Block>
+    kind: FnKind
+    span: Span
+}
+
+record FieldDecl { name: String, ty: TypeExpr }
+record VariantDecl { name: String, fields: List<FieldDecl> }
+/// A struct is stored as a single variant.
+record AdtDecl { name: String, generics: List<String>, is_enum: Bool, variants: List<VariantDecl>, span: Span }
+record ConstDecl { name: String, ty: TypeExpr, value: Expr, span: Span }
+
+record PactDecl { name: String, fns: List<FnDecl>, span: Span }
+/// `Type<T: Bound> keeps Pact { ... }`.
+record KeepDecl { pact_: String, generics: List<String>, bounds: List<Bound>, ty: TypeExpr, fns: List<FnDecl>, span: Span }
+
+choice Item {
+    IPact(PactDecl)
+    IKeep(KeepDecl)
+    IFn(FnDecl)
+    IAdt(AdtDecl)
+    IConst(ConstDecl)
+    IImport(String, Span)
+}

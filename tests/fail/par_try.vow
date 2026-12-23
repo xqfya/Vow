@@ -1,0 +1,4 @@
+// error: cannot leave a parallel loop
+vow f() -> Option<Int> uses Thread { for i in parallel 0..9 { Some(1)? }
+ None }
+vow main() uses Thread { f() }

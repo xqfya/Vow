@@ -1,0 +1,24 @@
+// `return`, `break` and `panic` may appear where a value is expected.
+record P { a: String, b: List<Int> }
+
+vow first(xs: List<String>) -> String {
+    for x in xs {
+        let p = P { a: x.clone(), b: if x == "stop" { return "stopped {x}" } else { [1] } }
+        if p.a.len() > 3 { return p.a.clone() }
+    }
+    join(["z{2}", return "none{1}"], "")
+}
+vow pick(o: Option<Int>) -> Int { when o { Some(x) => x, None => panic("empty") } }
+vow loops() -> Int {
+    var n = 0
+    while true {
+        n += 1
+        let s = "s{n}" + if n > 3 { break } else { "-" }
+        n += s.len() - s.len()
+    }
+    n
+}
+
+vow main() uses Console {
+    print("{first(["a", "long one", "stop"])} {first(["b", "stop"])} {first([])} {pick(Some(3))} {loops()}")
+}

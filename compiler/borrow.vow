@@ -1,0 +1,453 @@
+// Ownership checking.
+//
+// References are never values in Vow: they exist only as parameters, loop
+// variables and match bindings. That keeps every borrow inside a visible
+// scope, so no lifetime annotations are needed. This pass rejects:
+//   - using a value after it moved,
+//   - moving out of something that is only borrowed,
+//   - changing something while it is borrowed elsewhere,
+//   - changing something that was not declared mutable.
+
+import "check.vow"
+
+/// A variable plus the fields leading to a place; stops at the first index or
+/// dereference, which makes it conservative.
+record Path { root: Int, fields: List<Int>, exclusive: Bool }
+
+/// Moved variables, sorted. When `live` is false this point is unreachable.
+record State { live: Bool, moved: List<Int> }
+
+record Loop { entry: List<Int>, exits: State, first: Int }
+
+/// A closure whose body is being checked, and the outer places it has used;
+/// here `exclusive` marks a change.
+record Inside { first: Int, mode: Mode, used: List<Path> }
+
+record Borrow_ {
+    st: State
+    /// Places in use by an enclosing loop or match.
+    locks: List<Path>
+    loops: List<Loop>
+    /// One past the highest local id declared so far.
+    seen: Int
+    /// Locals below this id belong to code outside the current parallel loop.
+    outside: Int
+    closures: List<Inside>
+    /// What each lent closure uses, by its first local.
+    uses_: List<Inside>
+}
+
+vow dead() -> State { State { live: false, moved: [] } }
+
+vow join_states(a: State, b: State) -> State {
+    if !a.live { return b.clone() }
+    if !b.live { return a.clone() }
+    var out = a.moved.clone()
+    for l in b.moved { if !out.contains(l) { out.push(l) } }
+    out.sort()
+    State { live: true, moved: out }
+}
+vow overlap(a: Path, b: Path) -> Bool {
+    if a.root != b.root { return false }
+    for i in 0..min(a.fields.len(), b.fields.len()) { if a.fields[i] != b.fields[i] { return false } }
+    true
+}
+
+vow check_borrows(p: Program, c: edit Checker, f: TFn) -> Result<Unit, Diag> {
+    var b = Borrow_ { st: State { live: true, moved: [] }, locks: [], loops: [], seen: f.params.len(), outside: 0, closures: [], uses_: [] }
+    for e in f.requires_ { bvalue(p, edit c, f.locals, edit b, e)? }
+    when f.body {
+        Some(e) => bvalue(p, edit c, f.locals, edit b, e)?
+        None => {}
+    }
+    // Owned parameters are gone by the time `promises` runs.
+    var gone: List<Int> = []
+    for q in f.params { if f.locals[q].kind == Owned && !is_copy(p, edit c, f.locals[q].ty) { gone.push(q) } }
+    b.st = State { live: true, moved: gone }
+    for e in f.ensures_ { bvalue(p, edit c, f.locals, edit b, e)? }
+    Ok(unit())
+}
+
+vow path_of(e: TExpr) -> Option<Path> {
+    when e.kind {
+        TLocal(l) => Some(Path { root: l, fields: [], exclusive: false })
+        TField(x, i) => {
+            var q = path_of(*x)?
+            if !through_pointer(*x) { q.fields.push(i) }
+            Some(q)
+        }
+        TIndex(x, _) => path_of(*x)
+        TDeref(x) => path_of(*x)
+        _ => None
+    }
+}
+vow through_pointer(e: TExpr) -> Bool {
+    when e.kind {
+        TField(x, _) => through_pointer(*x)
+        TIndex(_, _) => true
+        TDeref(_) => true
+        _ => false
+    }
+}
+
+/// Phase 1 for a place: evaluate its indices and any temporary base.
+vow bprepare(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: TExpr) -> Result<Unit, Diag> {
+    when e.kind {
+        TLocal(_) => Ok(unit())
+        TField(x, _) => bprepare(p, edit c, ls, edit b, *x)
+        TDeref(x) => bprepare(p, edit c, ls, edit b, *x)
+        TIndex(x, i) => {
+            bprepare(p, edit c, ls, edit b, *x)?
+            bvalue(p, edit c, ls, edit b, *i)
+        }
+        _ => bvalue(p, edit c, ls, edit b, e)
+    }
+}
+
+/// Phase 2: actually touch the place.
+vow access(ls: List<Local>, b: edit Borrow_, e: TExpr, write: Bool, whole: Bool) -> Result<Unit, Diag> {
+    touch(ls, edit b, e, write, whole)?
+    when path_of(e) {
+        Some(q) => { if write { return can_write(ls[q.root], e.span) } }
+        None => {}
+    }
+    Ok(unit())
+}
+/// Checks that a place is intact and not in conflicting use.
+vow touch(ls: List<Local>, b: edit Borrow_, e: TExpr, write: Bool, whole: Bool) -> Result<Unit, Diag> {
+    let q = when path_of(e) { Some(q) => q, None => return Ok(unit()) }
+    let name = ls[q.root].name.clone()
+    let plain = when e.kind { TLocal(_) => true, _ => false }
+    if b.st.live && b.st.moved.contains(q.root) && !(whole && plain) {
+        return err_help(e.span, "`{name}` was moved, so it cannot be used here", "pass `{name}.clone()` earlier if you need to keep it")
+    }
+    for k in edit b.closures {
+        if q.root < k.first {
+            if write && k.mode != Mut {
+                return err_help(e.span, "`{name}` belongs to the code around this function, which may only read it", "if the function is passed as `edit`, write `edit |...|`; otherwise return the new value")
+            }
+            let u = Path { root: q.root, fields: q.fields.clone(), exclusive: write }
+            if !k.used.contains(u) { k.used.push(u) }
+        }
+    }
+    if write && q.root < b.outside {
+        return err_help(e.span, "`{name}` is shared by every iteration of this parallel loop, so none may change it or take it", "change the loop's own item with `for x in parallel edit`, or send values through a `Channel`")
+    }
+    for k in b.locks {
+        if overlap(q, k) && (write || k.exclusive) {
+            let what = if write { "changed" } else { "used" }
+            return err_help(e.span, "`{name}` is in use by an enclosing `for` or `when`, so it cannot be {what} here", "finish the loop or match first, or work on a `.clone()`")
+        }
+    }
+    Ok(unit())
+}
+vow can_write(l: Local, span: Span) -> Result<Unit, Diag> {
+    when l.kind {
+        RefMut => Ok(unit())
+        Owned => {
+            if l.mutable { return Ok(unit()) }
+            err_help(span, "`{l.name}` cannot be changed", "declare it with `var {l.name}`")
+        }
+        Ref => err_help(span, "`{l.name}` is only borrowed, so it cannot be changed", "take it as `edit` (parameter, `for x in edit`, or `when edit`)")
+    }
+}
+
+/// Evaluates `e` and takes ownership of the result.
+vow bvalue(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: TExpr) -> Result<Unit, Diag> {
+    if !is_place(e) { return brvalue(p, edit c, ls, edit b, e) }
+    bprepare(p, edit c, ls, edit b, e)?
+    access(ls, edit b, e, false, false)?
+    if is_copy(p, edit c, e.ty) { return Ok(unit()) }
+    let l = when e.kind {
+        TLocal(l) => l
+        _ => return err_help(e.span, "cannot move a `{show(e.ty)}` out of the value that holds it", "copy it with `.clone()`, or swap something in with `replace(edit place, new)`")
+    }
+    if ls[l].kind != Owned {
+        return err_help(e.span, "`{ls[l].name}` is only borrowed, so it cannot be given away", "copy it with `.clone()`, or take the parameter as `take`")
+    }
+    if b.closures.any(|k| l < k.first) {
+        return err_help(e.span, "`{ls[l].name}` belongs to the code around this function, which may run many times and cannot give it away", "copy it with `.clone()`")
+    }
+    touch(ls, edit b, e, true, false)?
+    if b.st.live {
+        b.st.moved.push(l)
+        b.st.moved.sort()
+    }
+    Ok(unit())
+}
+
+vow arg_phase1(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, m: Mode, e: TExpr) -> Result<Unit, Diag> {
+    if m == Own { bvalue(p, edit c, ls, edit b, e) } else { bprepare(p, edit c, ls, edit b, e) }
+}
+/// Borrows one argument, checking it against those already `held`.
+vow arg_phase2(ls: List<Local>, b: edit Borrow_, m: Mode, e: TExpr, held: edit List<Path>) -> Result<Unit, Diag> {
+    if m == Own { return Ok(unit()) }
+    let w = m == Mut
+    access(ls, edit b, e, w, false)?
+    var used: List<Path> = []
+    when path_of(e) {
+        Some(q) => used.push(Path { root: q.root, fields: q.fields.clone(), exclusive: w })
+        None => {}
+    }
+    when e.kind {
+        TClosure(k) => {
+            for u in b.uses_ { if u.first == k.first { used = u.used.clone() } }
+            // A later argument may have moved something it needs.
+            for u in used {
+                if b.st.live && b.st.moved.contains(u.root) {
+                    let n = ls[u.root].name.clone()
+                    return err_help(e.span, "`{n}` was moved, so it cannot be used here", "pass `{n}.clone()` earlier if you need to keep it")
+                }
+            }
+        }
+        _ => {}
+    }
+    let own = held.len()
+    for q in used {
+        for i in 0..own {
+            if overlap(q, held[i]) && (q.exclusive || held[i].exclusive) {
+                return err_help(e.span, "`{ls[q.root].name}` is being changed and used by the same call", "pass a `.clone()` for one of them")
+            }
+        }
+        held.push(q.clone())
+    }
+    Ok(unit())
+}
+vow args2(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, ma: Mode, x: TExpr, mb: Mode, y: TExpr) -> Result<Unit, Diag> {
+    var held: List<Path> = []
+    arg_phase1(p, edit c, ls, edit b, ma, x)?
+    arg_phase1(p, edit c, ls, edit b, mb, y)?
+    arg_phase2(ls, edit b, ma, x, edit held)?
+    arg_phase2(ls, edit b, mb, y, edit held)
+}
+
+vow bclosure(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, k: Closure, span: Span) -> Result<Unit, Diag> {
+    let st = b.st.clone()
+    let loops = replace(edit b.loops, [])
+    b.closures.push(Inside { first: k.first, mode: k.mode, used: [] })
+    b.seen = max(b.seen, k.end)
+    bvalue(p, edit c, ls, edit b, *k.body)?
+    let done = b.closures.pop()
+    b.loops = loops
+    b.st = st
+    if k.mode == Own {
+        for l in k.caps { bvalue(p, edit c, ls, edit b, mk(TLocal(l), ls[l].ty.clone(), span))? }
+    } else {
+        when take done { Some(u) => b.uses_.push(u), None => {} }
+    }
+    Ok(unit())
+}
+
+/// `first` is the loop's first variable and `end` one past its last.
+vow bloop(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, body: TExpr, forever: Bool, first: Int, end: Int, par: Bool) -> Result<Unit, Diag> {
+    let old = b.outside
+    if par { b.outside = first }
+    bloop_inner(p, edit c, ls, edit b, body, forever, end)?
+    b.outside = old
+    Ok(unit())
+}
+vow bloop_inner(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, body: TExpr, forever: Bool, end: Int) -> Result<Unit, Diag> {
+    let after = b.st.clone()
+    b.loops.push(Loop { entry: after.moved.clone(), exits: dead(), first: b.seen })
+    b.seen = max(b.seen, end)
+    bvalue(p, edit c, ls, edit b, body)?
+    back_edge(ls, b, body.span)?
+    when b.loops.pop() {
+        Some(l) => b.st = join_states(l.exits, if forever { dead() } else { after })
+        None => {}
+    }
+    Ok(unit())
+}
+vow back_edge(ls: List<Local>, b: Borrow_, span: Span) -> Result<Unit, Diag> {
+    if !b.st.live { return Ok(unit()) }
+    let k = b.loops.len() - 1
+    // Variables declared inside the loop are fresh every time round.
+    for l in b.st.moved {
+        if l < b.loops[k].first && !b.loops[k].entry.contains(l) {
+            let n = ls[l].name.clone()
+            return err_help(span, "`{n}` is moved in this loop, so the next round could not use it", "move `{n}.clone()`, or give `{n}` a new value before the round ends")
+        }
+    }
+    Ok(unit())
+}
+vow declare_pat(b: edit Borrow_, q: TPat) {
+    when q {
+        TpBind(l) => b.seen = max(b.seen, l + 1)
+        TpVariant(_, sub, _) => for_each_pat(edit b, sub)
+        _ => {}
+    }
+}
+vow for_each_pat(b: edit Borrow_, qs: List<TPat>) { for q in qs { declare_pat(edit b, q) } }
+
+vow bstmt(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, s: TStmt) -> Result<Unit, Diag> {
+    when s {
+        TsLet(l, e) => {
+            bvalue(p, edit c, ls, edit b, e)?
+            b.seen = max(b.seen, l + 1)
+            Ok(unit())
+        }
+        TsExpr(e) => {
+            // A bare place is only looked at.
+            if !is_place(e) { return brvalue(p, edit c, ls, edit b, e) }
+            bprepare(p, edit c, ls, edit b, e)?
+            access(ls, edit b, e, false, false)
+        }
+        TsAssign(q, op, v, _) => {
+            if is_some(op) && q.ty.is("String") { return args2(p, edit c, ls, edit b, Borrow, v, Mut, q) }
+            bvalue(p, edit c, ls, edit b, v)?
+            bprepare(p, edit c, ls, edit b, q)?
+            access(ls, edit b, q, true, !is_some(op))?
+            when q.kind {
+                TLocal(l) => {
+                    var kept: List<Int> = []
+                    for m in b.st.moved { if m != l { kept.push(m) } }
+                    b.st.moved = kept
+                }
+                _ => {}
+            }
+            Ok(unit())
+        }
+        TsWhile(cond, body) => {
+            let entry = b.st.moved.clone()
+            bvalue(p, edit c, ls, edit b, cond)?
+            for l in b.st.moved {
+                if !entry.contains(l) { return err(cond.span, "`{ls[l].name}` is moved by this condition, so it could not be checked again") }
+            }
+            let forever = when cond.kind { TBool(true) => true, _ => false }
+            bloop(p, edit c, ls, edit b, body, forever, 0, 0, false)
+        }
+        TsRange(l, x, y, body, par) => {
+            bvalue(p, edit c, ls, edit b, x)?
+            bvalue(p, edit c, ls, edit b, y)?
+            bloop(p, edit c, ls, edit b, body, false, l, l + 1, par)
+        }
+        TsEach(ix, l, m, xs, body, par) => {
+            let n = b.locks.len()
+            lock(p, edit c, ls, edit b, xs, m)?
+            bloop(p, edit c, ls, edit b, body, false, if ix >= 0 { ix } else { l }, l + 1, par)?
+            unlock(edit b, n)
+            Ok(unit())
+        }
+    }
+}
+/// Borrows `e` for a whole scope.
+vow lock(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: TExpr, m: Mode) -> Result<Unit, Diag> {
+    bprepare(p, edit c, ls, edit b, e)?
+    access(ls, edit b, e, m == Mut, false)?
+    when path_of(e) {
+        Some(q) => b.locks.push(Path { root: q.root, fields: q.fields.clone(), exclusive: m == Mut })
+        None => {}
+    }
+    Ok(unit())
+}
+vow unlock(b: edit Borrow_, n: Int) { while b.locks.len() > n { b.locks.pop() } }
+
+vow bcall(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, list: List<TArg>, ty: Ty) -> Result<Unit, Diag> {
+    var held: List<Path> = []
+    for a in list { arg_phase1(p, edit c, ls, edit b, a.mode, a.expr)? }
+    for a in list { arg_phase2(ls, edit b, a.mode, a.expr, edit held)? }
+    if ty.is("Never") { b.st = dead() }
+    Ok(unit())
+}
+vow brvalue(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: TExpr) -> Result<Unit, Diag> {
+    when e.kind {
+        TInterp(parts) => {
+            for q in parts {
+                when q {
+                    TPartExpr(x) => {
+                        bprepare(p, edit c, ls, edit b, x)?
+                        access(ls, edit b, x, false, false)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(unit())
+        }
+        TNeg(x) => bvalue(p, edit c, ls, edit b, *x)
+        TNot(x) => bvalue(p, edit c, ls, edit b, *x)
+        TBitNot(x) => bvalue(p, edit c, ls, edit b, *x)
+        TCast(x, _) => bvalue(p, edit c, ls, edit b, *x)
+        TTry(x) => bvalue(p, edit c, ls, edit b, *x)
+        TBin(op, x, y) => {
+            if op == And || op == Or {
+                bvalue(p, edit c, ls, edit b, *x)?
+                let s = b.st.clone()
+                bvalue(p, edit c, ls, edit b, *y)?
+                b.st = join_states(b.st, s)
+                return Ok(unit())
+            }
+            let m = if is_copy(p, edit c, (*x).ty) { Own } else { Borrow }
+            args2(p, edit c, ls, edit b, m, *x, m, *y)
+        }
+        TClosure(k) => bclosure(p, edit c, ls, edit b, k, e.span)
+        TCall(_, list) => bcall(p, edit c, ls, edit b, list, e.ty)
+        TApply(list) => bcall(p, edit c, ls, edit b, list, e.ty)
+        TSpawn(_, list) => {
+            for a in list { bvalue(p, edit c, ls, edit b, a.expr)? }
+            Ok(unit())
+        }
+        TMake(_, fs) => {
+            for f in fs { bvalue(p, edit c, ls, edit b, f.value)? }
+            Ok(unit())
+        }
+        TList(xs) => {
+            for x in xs { bvalue(p, edit c, ls, edit b, x)? }
+            Ok(unit())
+        }
+        TIf(cond, t, other) => {
+            bvalue(p, edit c, ls, edit b, *cond)?
+            let s = b.st.clone()
+            bvalue(p, edit c, ls, edit b, *t)?
+            let after = replace(edit b.st, s)
+            when other {
+                Some(f) => bvalue(p, edit c, ls, edit b, *f)?
+                None => {}
+            }
+            b.st = join_states(b.st, after)
+            Ok(unit())
+        }
+        TMatch(m, x, arms) => {
+            let n = b.locks.len()
+            if m == Own { bvalue(p, edit c, ls, edit b, *x)? } else { lock(p, edit c, ls, edit b, *x, m)? }
+            let s = b.st.clone()
+            var out = dead()
+            for a in arms {
+                b.st = s.clone()
+                declare_pat(edit b, a.pat)
+                bvalue(p, edit c, ls, edit b, a.body)?
+                out = join_states(out, b.st)
+            }
+            b.st = out
+            unlock(edit b, n)
+            Ok(unit())
+        }
+        TBlock(ss, tail) => {
+            for s in ss { bstmt(p, edit c, ls, edit b, s)? }
+            when tail {
+                Some(t) => bvalue(p, edit c, ls, edit b, *t)
+                None => Ok(unit())
+            }
+        }
+        TReturn(v) => {
+            when v {
+                Some(x) => bvalue(p, edit c, ls, edit b, *x)?
+                None => {}
+            }
+            b.st = dead()
+            Ok(unit())
+        }
+        TBreak => {
+            let k = b.loops.len() - 1
+            b.loops[k].exits = join_states(b.loops[k].exits, b.st)
+            b.st = dead()
+            Ok(unit())
+        }
+        TContinue => {
+            back_edge(ls, b, e.span)?
+            b.st = dead()
+            Ok(unit())
+        }
+        // Literals; places were handled by `bvalue`.
+        _ => Ok(unit())
+    }
+}

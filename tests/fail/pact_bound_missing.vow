@@ -1,0 +1,4 @@
+// error: needs a type that keeps `Ordered`
+record P<T> { a: T }
+P<T> keeps Ordered { vow compare(a: P<T>, b: P<T>) -> Int { a.a.compare(b.a) } }
+vow main() {}

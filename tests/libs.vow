@@ -1,0 +1,8 @@
+// Imports every library, so that both compilers are compared on them.
+import "../lib/system.vow"
+import "../lib/window.vow"
+import "../lib/json.vow"
+import "../lib/zip.vow"
+import "../lib/sha1.vow"
+
+vow main() {}

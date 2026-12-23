@@ -1,0 +1,2 @@
+// error: cannot tell what this function returns
+vow main() { [1].map(|x| Some(x)?) }

@@ -1,0 +1,106 @@
+{
+  "Main function": {
+    "prefix": "main",
+    "body": [
+      "vow main() uses Console {",
+      "\t${0:print(\"Hello\")}",
+      "}"
+    ],
+    "description": "Main function"
+  },
+  "Function": {
+    "prefix": "vow",
+    "body": [
+      "vow ${1:name}(${2:x: Int}) -> ${3:Int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "Function with promises": {
+    "prefix": "vowp",
+    "body": [
+      "vow ${1:name}(${2:x: Int}) -> ${3:Int}",
+      "\texpects ${4:x > 0}",
+      "\tpromises ${5:result > 0}",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function with promises"
+  },
+  "Record": {
+    "prefix": "record",
+    "body": [
+      "record ${1:Name} {",
+      "\t${2:field}: ${3:Int}",
+      "}"
+    ],
+    "description": "Record"
+  },
+  "Choice": {
+    "prefix": "choice",
+    "body": [
+      "choice ${1:Name} {",
+      "\t${2:First}(${3:Int})",
+      "\t${4:Second}",
+      "}"
+    ],
+    "description": "Choice"
+  },
+  "Pact": {
+    "prefix": "pact",
+    "body": [
+      "pact ${1:Name} {",
+      "\tvow ${2:action}(${3:it}: Self) -> ${4:Int}",
+      "}"
+    ],
+    "description": "Pact"
+  },
+  "Keep a pact": {
+    "prefix": "keeps",
+    "body": [
+      "${1:Type} keeps ${2:Pact} {",
+      "\tvow ${3:action}(${4:it}: Self) -> ${5:Int} {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Keep a pact"
+  },
+  "When": {
+    "prefix": "when",
+    "body": [
+      "when ${1:value} {",
+      "\t${2:Some(x)} => ${3:x}",
+      "\t${4:None} => $0",
+      "}"
+    ],
+    "description": "When"
+  },
+  "For each": {
+    "prefix": "for",
+    "body": [
+      "for ${1:x} in ${2:list} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "For each"
+  },
+  "Parallel loop": {
+    "prefix": "forp",
+    "body": [
+      "for ${1:x} in parallel edit ${2:list} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Parallel loop"
+  },
+  "Closure": {
+    "prefix": "fn",
+    "body": [
+      "|${1:x}| ${0:x}"
+    ],
+    "description": "Closure"
+  }
+}

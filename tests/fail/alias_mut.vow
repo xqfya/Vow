@@ -1,0 +1,4 @@
+// error: changed and used by the same call
+vow f(a: edit List<Int>, b: List<Int>) {}
+vow main() { var xs = [1]
+ f(edit xs, xs) }

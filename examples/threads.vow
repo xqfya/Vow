@@ -1,0 +1,49 @@
+// Threads in Vow. Data races are compile errors.
+
+record Order { id: Int, total: Int }
+
+vow count_primes(from: Int, to: Int) -> Int {
+    var found = 0
+    for n in from..to {
+        var prime = n > 1
+        var d = 2
+        while prime && d * d <= n {
+            if n % d == 0 { prime = false }
+            d += 1
+        }
+        if prime { found += 1 }
+    }
+    found
+}
+
+vow take_orders(out: Channel<Order>, first: Int) uses Thread {
+    for i in first..first + 5 { out.send(Order { id: i, total: i * 10 }) }
+}
+
+vow main() uses Console, Thread {
+    // `spawn` runs a call on its own thread, and `wait` gives its result.
+    let low = spawn count_primes(0, 50000)
+    let high = spawn count_primes(50000, 100000)
+    print("primes: {low.wait() + high.wait()}")
+
+    // Each round may change its own item. Everything outside is read-only, so
+    // writing `sum += x` in this loop would not compile.
+    var squares = filled(10, 0)
+    for i, x in parallel edit squares { x = i * i }
+    print("squares: {squares}")
+
+    // A channel hands values from one thread to another.
+    let orders: Channel<Order> = channel(4)
+    let a = spawn take_orders(orders.clone(), 0)
+    let b = spawn take_orders(orders.clone(), 100)
+    var total = 0
+    for i in 0..10 {
+        when orders.receive() {
+            Some(o) => total += o.total
+            None => {}
+        }
+    }
+    a.wait()
+    b.wait()
+    print("orders: {total}")
+}

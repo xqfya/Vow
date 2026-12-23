@@ -1,0 +1,26 @@
+import "../../lib/system.vow"
+
+vow main() uses Console, File, Env, Network, Process, Clock {
+    let dir = "{env("TEMP").unwrap_or("/tmp")}/vow-sys-{process_id()}/é/deep"
+    make_dirs(dir)
+    let f = "{dir}/ü.txt"
+    print("{save_file(f, "one")} {save_file(f, "two!")} {read_file(f)} {file_size(f)} {file_size(dir)}")
+    print("{list_dir(folder_of(dir))} {list_dir(dir)} {list_dir("{dir}/none")}")
+    var locked = ""
+    var open = ""
+    print("{protect_into("secret", edit locked)} {locked.contains("secret")} {unprotect_into(locked, edit open)} {open}")
+    var bad = ""
+    print("{unprotect_into("nonsense", edit bad)} {bad.len()}")
+    // Nothing goes over plain HTTP, and a refused connection is not a crash.
+    print("{request("GET", "http://example.com/", "", "").status} {request("GET", "http://127.0.0.1:1/", "", "").status} {request("GET", "nonsense", "", "").status}")
+    let log = "{dir}/log"
+    for name in ["cmd", "no-such-program"] {
+        let p = start_process(["where", name.clone()], dir, log)
+        while exit_code(p) == -1 { sleep(10) }
+        print("{exit_code(p)} {read_file(log).unwrap_text().contains("cmd.exe")}")
+    }
+    print("{start_process(["no-such-program"], dir, log)}")
+    print("{now_unix() > 1700000000} {open_page("file:///c:/windows")}")
+    for n in list_dir(dir) { remove_file("{dir}/{n}") }
+}
+vow unwrap_text(r: take Result<String, String>) -> String { when take r { Ok(s) => s, Err(e) => e } }

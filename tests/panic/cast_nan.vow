@@ -1,0 +1,3 @@
+// panic: number out of range
+vow main() { let z = 0.0
+ let y = (z / z) as Int }

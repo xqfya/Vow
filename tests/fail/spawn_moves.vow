@@ -1,0 +1,5 @@
+// error: `s` was moved
+vow f(s: String) {}
+vow main() uses Thread, Console { let s = "a{1}"
+ let t = spawn f(s)
+ print(s) }

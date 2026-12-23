@@ -1,0 +1,5 @@
+# The tests compare bytes, so line endings must stay as they are.
+* -text
+
+# GitHub does not know Vow, so count its files as plain text.
+*.vow linguist-language=Text linguist-detectable

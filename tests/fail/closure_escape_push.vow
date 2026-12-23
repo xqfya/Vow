@@ -1,0 +1,4 @@
+// error: is only borrowed
+vow keep(f: vow() -> Int, fs: edit List<vow() -> Int>) { fs.push(f) }
+vow main() { var fs: List<vow() -> Int> = []
+ keep(|| 1, edit fs) }

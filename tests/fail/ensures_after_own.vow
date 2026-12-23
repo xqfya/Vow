@@ -1,0 +1,3 @@
+// error: was moved
+vow f(xs: take List<Int>) -> Int promises xs.len() == result { 0 }
+vow main() { f([]) }

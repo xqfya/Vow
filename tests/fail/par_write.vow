@@ -1,0 +1,3 @@
+// error: shared by every iteration
+vow main() uses Thread { var n = 0
+ for i in parallel 0..9 { n += 1 } }

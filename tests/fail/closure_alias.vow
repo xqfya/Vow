@@ -1,0 +1,3 @@
+// error: changed and used by the same call
+vow main() { var xs = [1]
+ xs.each(edit |x| xs.push(x)) }

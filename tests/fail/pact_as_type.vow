@@ -1,0 +1,4 @@
+// error: is a pact, not a type
+pact Shape { }
+vow f(x: Shape) {}
+vow main() {}

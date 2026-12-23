@@ -1,0 +1,5 @@
+// Lines from different threads must never mix.
+vow main() uses Console, Thread {
+    let line = filled(60, "ab").join("")
+    for i in parallel 0..400 { print(line) }
+}

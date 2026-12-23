@@ -1,0 +1,3 @@
+// panic: number out of range
+vow main() { let x = 300
+ let y = x as U8 }

@@ -1,0 +1,2 @@
+// error: does not fit in `U8`
+vow main() { let x: U8 = 256 }

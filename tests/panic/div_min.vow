@@ -1,0 +1,3 @@
+// panic: number out of range
+vow main() { let z = -1
+ let y = (-9223372036854775807 - 1) / z }

@@ -1,0 +1,4 @@
+// error: shared by every iteration
+vow eat(s: take String) {}
+vow main() uses Thread { let s = "a{1}"
+ for i in parallel 0..9 { eat(s) } }

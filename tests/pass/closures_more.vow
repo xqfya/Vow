@@ -1,0 +1,71 @@
+const SQUARE: vow(Int) -> Int = |x| x * x
+record Stack<T> { items: List<T>, on_push: vow(T) uses Thread }
+choice Op { Apply(vow(Int) -> Int), Skip }
+
+vow positive(xs: List<Int>) -> List<Int>
+    expects xs.all(|x| x > 0)
+    promises result.len() == xs.len() && result.all(|x| xs.any(|y| y * 2 == x))
+{ xs.map(|x| x * 2) }
+vow compose(f: take vow(Int) -> Int, g: take vow(Int) -> Int) -> (vow(Int) -> Int) { |x| g(f(x)) }
+vow counter(ch: take Channel<Int>) -> vow(Int) uses Thread { |x| { ch.send(x) } }
+vow build(n: Int, f: vow(Int) -> String) -> List<String> {
+    var out: List<String> = []
+    for i in 0..n { out.push(f(i)) }
+    out
+}
+vow heavy(f: take vow(Int) -> Int) -> Int uses Thread {
+    var xs = filled(100, 1)
+    for i, x in parallel edit xs { x = f(i) }
+    xs.fold(0, |a, x| a + x)
+}
+vow fallible(xs: List<String>) -> Result<Int, String> {
+    var total = 0
+    let check = |s: String| -> Result<Int, String> {
+        if s == "" { return Err("empty") }
+        Ok(s.len())
+    }
+    for x in xs { total += check(x)? }
+    Ok(total)
+}
+vow walk(n: Int, visit: edit vow(Int, String)) {
+    if n == 0 { return }
+    visit(n, "n{n}")
+    walk(n - 1, edit visit)
+}
+vow pick(flag: Bool, a: take String) -> vow() -> String {
+    if flag { || a.clone() } else { || "none" }
+}
+
+vow main() uses Console, Thread {
+    print("{(SQUARE)(5)} {[1, 2].map(SQUARE)} {positive([1, 2, 3])}")
+    let base = "k{1}"
+    let f = compose(|x| x + "k1".len(), SQUARE)
+    print("{f(1)}")
+    let ch: Channel<Int> = channel(8)
+    let s = Stack { items: [1], on_push: counter(ch.clone()) }
+    (s.on_push)(4)
+    s.on_push(5)
+    ch.close()
+    print("{ch.receive()} {ch.receive()} {ch.receive()} {s.items}")
+    print("{build(3, |i| "{base}{i}")}")
+    let k = [3, 4]
+    print("{heavy(|x| x + k[x % 2])}")
+    print("{fallible(["ab", "c"])} {fallible(["ab", ""])}")
+    var log: List<String> = []
+    var sum = 0
+    walk(3, edit |n, s| {
+        log.push("{s}!")
+        sum += n
+    })
+    print("{log} {sum} {pick(true, "yes")()} {pick(false, "x")()}")
+    var ops = [Apply(|x| x + 1), Skip, Apply(SQUARE)]
+    for op in ops { when op { Apply(f) => print("{f(9)}"), Skip => print("-") } }
+    ops[1] = Apply(|x| x - [1, 2].len())
+    when ops[1] { Apply(f) => print("{f(9)}"), Skip => {} }
+    let tasks = [1, 2, 3].map(|n| spawn slow(n))
+    print("{tasks.len()}")
+    var g = |x: Int| x
+    g = |x| x * sum
+    print("{g(2)} {g}")
+}
+vow slow(n: Int) -> Int { n * n }

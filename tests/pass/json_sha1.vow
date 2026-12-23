@@ -1,0 +1,21 @@
+import "../../lib/json.vow"
+import "../../lib/sha1.vow"
+
+vow main() uses Console {
+    let j = parse_json("\{\"a\": [1, -2.5e3, true, null], \"b\": \"x\\n\\u00e9\\ud83d\\ude00\\\"\", \"c\": \{\}, \"id\": 12345678901234567890\}")
+    when j {
+        Ok(j) => {
+            print("{show_json(j)}")
+            print("{j.text_at("b")} {j.at("a").items().len()} {j.at("nope").text()}. {j.text_at("id")} {j.at("a").items()[0].number()}")
+            print("{when parse_json(show_json(j)) { Ok(k) => k == j, Err(_) => false }}")
+        }
+        Err(e) => print(e)
+    }
+    for bad in ["", "[1,]", "\{\"a\"\}", "[1", "\"x", "tru", "1 2", "\"\\q\"", "[1 2]", "-"] {
+        print("{bad}: {when parse_json(bad) { Ok(_) => "accepted", Err(e) => e }}")
+    }
+    var deep = ""
+    for i in 0..500 { deep += "[" }
+    print("{when parse_json(deep) { Ok(_) => "accepted", Err(e) => e }}")
+    print("{sha1("")}\n{sha1("abc")}\n{sha1(filled(1000, "0123456789").join(""))}")
+}

@@ -1,0 +1,24 @@
+vow clamp(x: Int, lo: Int, hi: Int) -> Int
+    expects lo <= hi
+    promises result >= lo && result <= hi
+{
+    if x < lo { return lo }
+    if x > hi { hi } else { x }
+}
+vow sorted(xs: take List<Int>) -> List<Int>
+    promises result.is_sorted()
+{
+    var ys = xs
+    ys.sort()
+    ys
+}
+vow add(xs: edit List<String>, s: take String)
+    promises xs.len() > 0
+{ xs.push(s) }
+
+vow main() uses Console {
+    print("{clamp(5, 0, 3)} {clamp(-5, 0, 3)} {clamp(2, 0, 3)} {sorted([3, 1, 2])}")
+    var xs: List<String> = []
+    add(edit xs, "a{1}")
+    print("{xs}")
+}

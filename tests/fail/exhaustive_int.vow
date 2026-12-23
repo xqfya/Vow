@@ -1,0 +1,3 @@
+// error: does not handle `_`
+vow main() { when 3 { 1 => {}
+ 2 => {} } }

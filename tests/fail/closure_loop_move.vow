@@ -1,0 +1,4 @@
+// error: is moved in this loop
+vow go(f: take vow() -> Int) {}
+vow main() { let s = "a{1}"
+ for i in 0..3 { go(|| s.len()) } }

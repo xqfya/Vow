@@ -1,0 +1,4 @@
+// error: cannot move
+record P { s: String }
+vow main() { let p = P { s: "a" }
+ let q = p.s }

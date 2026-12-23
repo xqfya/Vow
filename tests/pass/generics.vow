@@ -1,0 +1,40 @@
+record Pair<A, B> { a: A, b: B }
+choice List2<T> { End, More(T, Box<List2<T>>) }
+choice Color { Red, Green, Blue }
+choice Light { Red, Off }
+
+vow flip<A, B>(p: take Pair<A, B>) -> Pair<B, A> { Pair { a: p.b.clone(), b: p.a.clone() } }
+vow size<T>(l: List2<T>) -> Int { when l { End => 0, More(_, rest) => 1 + size(*rest) } }
+vow name(c: Color) -> String { when c { Red => "red", Green => "green", Blue => "blue" } }
+vow kind(s: String, n: Int) -> Int {
+    when s {
+        "one" => 1
+        "" => 0
+        _ => when n { 1 => 10, -1 => -10, _ => { if n > 5 { 6 } else { 5 } } }
+    }
+}
+vow area(p: Pair<Int, Int>) -> Int { p.a * p.b }
+vow area(c: Color) -> Int { 0 }
+
+vow main() uses Console {
+    print("{flip(Pair { a: 1, b: "x" })}")
+    let l = More("a", box(More("b", box(End))))
+    print("{size(l)} {l}")
+    print("{name(Color.Red)} {name(Blue)} {Light.Red} {Light.Red == Off}")
+    print("{kind("one", 0)} {kind("", 0)} {kind("z", 1)} {kind("z", -1)} {kind("z", 9)} {kind("z", 2)}")
+    print("{Pair { a: 3, b: 4 }.area()} {area(Green)}")
+    var m: Map<Int, String> = new_map()
+    for i in 0..1000 { m.insert(i * 7, "v{i}") }
+    for i in 0..1000 { m.insert(i * 7, "w{i}") }
+    print("{m.len()} {m.get(7 * 999)} {m.get(5)} {m.contains(0)}")
+    var ys = ["pear", "apple", "fig", "apple", ""]
+    ys.sort()
+    print("{ys} {ys.is_sorted()} {ys.contains("fig")}")
+    ys.reverse()
+    print("{ys.join("-")}")
+    print("{" a,b,,c ".trim().split(",")} {"abcabc".find("ca", 0)} {"abc".contains("x")}")
+    let nested: List<List<Int>> = [[1], []]
+    print("{nested} \{literal\} \"q\" é")
+    let e: Option<Option<Int>> = Some(None)
+    print("{e} {["a\"b\n"]}")
+}

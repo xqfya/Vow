@@ -1,0 +1,3 @@
+// error: endlessly
+vow f<T>(x: T, n: Int) { if n > 0 { f(Some(x.clone()), n - 1) } }
+vow main() { f(1, 3) }

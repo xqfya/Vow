@@ -1,0 +1,5 @@
+// error: in use by an enclosing
+vow eat(s: take List<String>) {}
+vow main() { let xs = ["a"]
+ for x in xs { eat(xs)
+ return } }

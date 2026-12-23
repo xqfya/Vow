@@ -1,0 +1,4 @@
+// error: moved by this condition
+vow eat(s: take String) -> Bool { true }
+vow main() { let s = "a"
+ while eat(s) {} }

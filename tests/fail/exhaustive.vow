@@ -1,0 +1,4 @@
+// error: does not handle `Some(None)`
+vow main() { let o = Some(Some(1))
+ when o { None => {}
+ Some(Some(_)) => {} } }
