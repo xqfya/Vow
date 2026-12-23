@@ -10,7 +10,7 @@ write_file_raw: FILE *f = open_path(x0, "wb"); if (!f) return false; bool ok = f
 remove_file: char *c = c_text(x0); bool ok = remove(c) == 0; free(c); return ok;
 file_exists: FILE *f = open_path(x0, "rb"); if (f) fclose(f); return f != NULL;
 args: @R r = {0}; int n = vow_argc - 1; if (n < 1) return r; r.ptr = vow_alloc(n * sizeof(Str)); r.len = r.cap = n; for (int i = 0; i < n; i++) { r.ptr[i] = (Str){0}; str_put(&r.ptr[i], vow_argv[i + 1], strlen(vow_argv[i + 1])); } return r;
-env_into: char *c = c_text(x0); pthread_mutex_lock(&vow_env); char *v = getenv(c); if (v) str_put(x1, v, strlen(v)); pthread_mutex_unlock(&vow_env); free(c); return v != NULL;
+env_into: return vow_get_env(x0, x1);
 set_env: vow_set_env(x0, x1); return 0;
 is_windows: return VOW_WINDOWS;
 process_id: return (int64_t)getpid();
