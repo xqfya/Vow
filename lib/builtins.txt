@@ -78,3 +78,8 @@ bits_float: double d; memcpy(&d, &x0, 8); return d;
 draw_image: sys_picture(x0, x1, x2, x3, x4, x5, x6, x7, x8); return 0;
 copy_text: return sys_copy(x0);
 paste_into: return sys_paste(x0);
+random_bytes_into: if (x0 < 0) return false; str_reserve(x1, x0); if (!secret_random(x1->ptr + x1->len, x0)) return false; x1->len += x0; return true;
+ask_hidden_into: return secret_ask(x0, x1);
+program_path_into: return secret_path(x0);
+write_program: return secret_write(x0, x1);
+run_guarded: return secret_run(x0->ptr, x0->len);

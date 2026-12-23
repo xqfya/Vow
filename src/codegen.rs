@@ -109,7 +109,8 @@ pub fn generate(c: &mut Checker, fns: &[TFn], main: Option<usize>, loc: &dyn Fn(
     }
     // Only programs that use the network, processes or windows get this part.
     let system = if g.out.contains("sys_") { include_str!("system.h") } else { "" };
-    format!("{}\n{system}\n{}\n{}\n{}\n{}", include_str!("runtime.h"), g.types, g.protos, g.threads, g.out)
+    let secret = if g.out.contains("secret_") { include_str!("secret.h") } else { "" };
+    format!("{}\n{system}\n{secret}\n{}\n{}\n{}\n{}", include_str!("runtime.h"), g.types, g.protos, g.threads, g.out)
 }
 
 impl<'a> Gen<'a> {

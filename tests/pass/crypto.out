@@ -1,0 +1,46 @@
+ok sha256 empty
+ok sha256 abc
+ok sha256 two blocks
+ok hmac
+ok pbkdf2
+ok scrypt small
+ok scrypt parallel
+ok shake256
+ok gcm empty
+ok gcm cipher
+ok gcm tag
+opens true, other extra false
+ true
+Zg true
+Zm8 true
+Zm9v true
+Zm9vYg true
+fn5-Pz8_ true
+A false
+Zh false
+Zg== false
+Zm 9v false
+Zm+v false
+c3a9
+71cca3cc87
+ed959c
+c385
+e697a5e69cac
+half a letter: false
+layers that cannot be undone: 0
+hello, this is a test message. can you decrypt me?
+hello world
+error: Wrong password, or the message was changed.
+héllo 🔐 after true
+error: Wrong password, or the message was changed.
+error: Wrong password, or the message was changed.
+error: Wrong password, or the message was changed.
+error: Wrong password, or the message was changed.
+error: Wrong password, or the message was changed.
+error: That isn't a valid vault64 message.
+error: That isn't a valid vault64 message.
+error: That isn't a valid vault64 message.
+error: That isn't a valid vault64 message.
+error: That isn't a valid vault64 message.
+error: Password can't be empty.
+recipes: 0 wrong, 7 layers used

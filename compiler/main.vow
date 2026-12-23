@@ -3,7 +3,26 @@
 import "codegen.vow"
 
 const PRELUDE: String = embed("../lib/prelude.vow")
-const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n\nVow needs GCC or Clang. Set VOW_CC to choose one."
+const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n  --encrypt        build a program that asks for a password before it runs\n\nVow needs GCC or Clang. Set VOW_CC to choose one."
+
+/// Library files the compiler itself builds from, for `--encrypt`.
+const OWN: String = "<vow>/"
+
+vow own_source(name: String) -> Option<String> {
+    when name {
+        "locked.vow" => Some(embed("../lib/locked.vow"))
+        "vault64.vow" => Some(embed("../lib/vault64.vow"))
+        "crypto.vow" => Some(embed("../lib/crypto.vow"))
+        "unicode.vow" => Some(embed("../lib/unicode.vow"))
+        "secret.vow" => Some(embed("../lib/secret.vow"))
+        "nfc.txt" => Some(embed("../lib/nfc.txt"))
+        _ => None
+    }
+}
+vow read_source(path: String) -> Option<String> uses File {
+    if path.starts_with(OWN) { return own_source(path.slice(OWN.len(), path.len())) }
+    when take read_file(path) { Ok(t) => Some(t), Err(_) => None }
+}
 
 vow fail(msg: String) -> Never uses Console, Env {
     eprint("error: {msg}")
@@ -70,9 +89,9 @@ vow embed_files(toks: List<Token>, path: String) -> Result<List<Token>, Diag> us
             Some(n) => {
                 let f = beside(path, n)
                 let span = toks[i].span.to(toks[i + 3].span)
-                when read_file(f) {
-                    Ok(data) => out.push(Token { tok: KStr([SLit(data)]), span: span, nl: toks[i].nl })
-                    Err(_) => return err(span, "cannot find {f}")
+                when read_source(f) {
+                    Some(data) => out.push(Token { tok: KStr([SLit(data)]), span: span, nl: toks[i].nl })
+                    None => return err(span, "cannot find {f}")
                 }
                 i += 4
             }
@@ -88,7 +107,7 @@ vow embed_files(toks: List<Token>, path: String) -> Result<List<Token>, Diag> us
 /// Loads a file and everything it imports, each file once.
 vow load(path: String, srcs: edit List<Source>, items: edit List<Item>) -> Result<Unit, Diag> uses Console, Env, File {
     for s in srcs { if s.path == path { return Ok(unit()) } }
-    var text = when read_file(path) { Ok(t) => t, Err(_) => fail("cannot read {path}") }
+    var text = when read_source(path) { Some(t) => t, None => fail("cannot read {path}") }
     if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text = text.slice(3, text.len()) }
     let file = srcs.len()
     srcs.push(new_source(path, text))
@@ -100,7 +119,7 @@ vow load(path: String, srcs: edit List<Source>, items: edit List<Item>) -> Resul
                 when it {
                     IImport(q, span) => {
                         let f = beside(path, q)
-                        if !file_exists(f) { return err(span, "cannot find {f}") }
+                        if !f.starts_with(OWN) && !file_exists(f) { return err(span, "cannot find {f}") }
                         load(f, edit srcs, edit items)?
                     }
                     _ => {}
@@ -268,6 +287,18 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
     if code != 0 { fail("the C compiler rejected Vow's output; this is a bug in Vow") }
 }
 
+/// Builds a program that holds `c`'s program encrypted; see lib/locked.vow.
+vow build_locked(c: String, out: String, o: Options) uses Console, Env, File, Process {
+    let plain = "{out}.{process_id()}.plain{exe_suffix()}"
+    let lock = "{out}.{process_id()}.lock{exe_suffix()}"
+    build(c, plain, o)
+    build(compile("{OWN}locked.vow", true), lock, Options { debug: false, track: o.track, window: false })
+    let code = run_command([lock.clone(), plain.clone(), out.clone()])
+    remove_file(plain)
+    remove_file(lock)
+    if code != 0 { fail("the program was not encrypted") }
+}
+
 /// Removes option `name` if it appears before the source file.
 vow flag(list: edit List<String>, name: String) -> Bool {
     for i in 0..list.len() {
@@ -283,11 +314,13 @@ vow flag(list: edit List<String>, name: String) -> Bool {
 vow main() uses Console, Env, File, Process {
     var list = args()
     let o = Options { debug: flag(edit list, "--debug"), track: flag(edit list, "--track-memory"), window: flag(edit list, "--window") }
+    let encrypt = flag(edit list, "--encrypt")
     if list.len() < 2 {
         print(USAGE)
         exit(if list.len() == 0 { 0 } else { 2 })
     }
     let file = list[1].clone()
+    if encrypt && list[0] != "build" { fail("`--encrypt` only works with `build`") }
     when list[0] {
         "check" => {
             compile(file, false)
@@ -301,8 +334,9 @@ vow main() uses Console, Env, File, Process {
                 if list.len() < 4 { fail("`-o` needs a path") }
                 out = list[3].clone()
             }
-            build(compile(file, true), out, o)
-            print("built {out}")
+            let c = compile(file, true)
+            if encrypt { build_locked(c, out, o) } else { build(c, out, o) }
+            print("built {out}{if encrypt { " (encrypted)" } else { "" }}")
         }
         "run" => {
             let dir = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))

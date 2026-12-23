@@ -1,0 +1,113 @@
+import "../../lib/vault64.vow"
+
+vow hex(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() { for k in [4, 0] { out.push("0123456789abcdef"[(s[i] >> k & 15) as Int]) } }
+    out
+}
+vow unhex(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() / 2 { out.push(parse_hex(upper(s.slice(i * 2, i * 2 + 2))) as U8) }
+    out
+}
+vow upper(s: String) -> String {
+    var out = ""
+    for i in 0..s.len() { out.push(if s[i] >= 'a' { s[i] - 32 } else { s[i] }) }
+    out
+}
+vow same(what: String, got: String, want: String) uses Console {
+    if got == want { print("ok {what}") } else { print("WRONG {what}\n  got  {got}\n  want {want}") }
+}
+vow shown(r: Result<String, String>) -> String { when r { Ok(t) => t.clone(), Err(e) => "error: {e}" } }
+
+/// Published examples: FIPS 180-4, RFC 4231, RFC 7914, FIPS 202 and the GCM paper.
+vow standards() uses Console {
+    same("sha256 empty", hex(sha256("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    same("sha256 abc", hex(sha256("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    same("sha256 two blocks", hex(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    same("hmac", hex(hmac_sha256("Jefe", "what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    same("pbkdf2", hex(pbkdf2_sha256("Password", "NaCl", 80000, 64)), "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d")
+    same("scrypt small", hex(scrypt("", "", 4, 1, 1, 64)), "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906")
+    same("scrypt parallel", hex(scrypt("password", "NaCl", 10, 8, 16, 64)), "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640")
+    same("shake256", hex(shake256("", 32)), "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f")
+
+    let zero = aes_gcm_lock(zeros(32), zeros(12), "", "")
+    same("gcm empty", hex(zero.tag), "530f8afbc74536b9a963b4f1c4cb738b")
+    let key = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce = unhex("cafebabefacedbaddecaf888")
+    let extra = unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let text = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+    let locked = aes_gcm_lock(key, nonce, extra, text)
+    same("gcm cipher", hex(locked.cipher), "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662")
+    same("gcm tag", hex(locked.tag), "76fc6ece0f4e1768cddf8853bb2d551b")
+    print("opens {aes_gcm_unlock(key, nonce, extra, locked.cipher, locked.tag) == Some(text)}, other extra {is_some(aes_gcm_unlock(key, nonce, "", locked.cipher, locked.tag))}")
+}
+
+vow texts() uses Console {
+    for t in ["", "f", "fo", "foo", "foob", "~~~???"] { print("{to_base64url(t)} {from_base64url(to_base64url(t)) == Some(t.clone())}") }
+    for bad in ["A", "Zh", "Zg==", "Zm 9v", "Zm+v"] { print("{bad} {is_some(from_base64url(bad))}") }
+    // e + accent, marks in the wrong order, Korean, and a sign that only splits.
+    for t in ["e\{301\}", "q\{307\}\{323\}", "\{1112\}\{1161\}\{11AB\}", "\{212B\}", "日本"] { print(hex(nfc(spell(t)).unwrap_or("bad"))) }
+    var cut = "é"
+    cut.push(0xC3)
+    print("half a letter: {is_some(nfc(cut))}")
+}
+/// Replaces \{hex} by that character.
+vow spell(t: String) -> String {
+    var out = ""
+    for part in t.split("\{") {
+        let end = part.find("\}", 0).unwrap_or(-1)
+        if end >= 0 { push_character(edit out, parse_hex(part.slice(0, end))) }
+        out += part.slice(end + 1, part.len())
+    }
+    out
+}
+
+vow layers() uses Console {
+    var bad = 0
+    for id in 0..layer_names().len() { for size in [0, 1, 2, 3, 17, 256, 1000] { for seed in ["a", "b", "c", "d"] {
+        let data = shake256("{seed} data", size)
+        let locked = lock_layer(id, data, seed)
+        if unlock_layer(id, locked, seed) != data || (size == 1000 && locked == data) { bad += 1 }
+    } } }
+    print("layers that cannot be undone: {bad}")
+}
+
+vow messages() -> Result<Unit, String> uses Console, Env {
+    // Written by the JavaScript version.
+    let old = "v64.2.toF4ypG-DHEgzIiICO4BCoULKYDktLnuBscVTQLBr82cDXL7EIa6-_QisFjVzoGO8aL3Zdw14Q-wAzneeBbg_usve4X89-6ls52P0qvd4NViBxsL9_WR11atVFsVwMwhc9FNfgaBigi4A1_htoyP"
+    print(vault_decrypt(old, "demo-pass")?)
+    print(vault_decrypt("v64.1.GTkhn9sjO1W9RNAmOz4sg7tVWEbXewedN2EEcuCSokclFbQJTcosxKfw8VO79VLHI2emWXwE8A", "demo-pass")?)
+    print(shown(vault_decrypt(old, "wrong")))
+    let first = vault_encrypt("héllo 🔐", "pw")?
+    print("{vault_decrypt(" {first.data}\n", "pw")?} after {first.layers.len() >= 8 && first.layers.len() <= 16}")
+    let data = from_base64url(first.data.slice(6, first.data.len())).unwrap_or("")
+    for at in [0, 16, 28, 44, data.len() - 1] {
+        let edited = data.slice(0, at) + flipped(data[at]) + data.slice(at + 1, data.len())
+        print(shown(vault_open(edited, "pw", VAULT_V2)))
+    }
+    for junk in ["", "junk", "v64.2.abc", "v64.3.abc", first.data + "!"] { print(shown(vault_decrypt(junk, "pw"))) }
+    print(shown(vault_decrypt(old, "")))
+    var seen: Map<String, Bool> = new_map()
+    var wrong = 0
+    for i in 0..300 {
+        let recipe = random_recipe()
+        if recipe.len() < 8 || recipe.len() > 16 { wrong += 1 }
+        for k in 1..recipe.len() { if recipe[k] == recipe[k - 1] { wrong += 1 } }
+        for id in recipe { seen.insert("{id}", true) }
+    }
+    print("recipes: {wrong} wrong, {seen.len()} layers used")
+    Ok(unit())
+}
+vow flipped(b: U8) -> String {
+    var out = ""
+    out.push(b ^ 1)
+    out
+}
+
+vow main() -> Result<Unit, String> uses Console, Env {
+    standards()
+    texts()
+    layers()
+    messages()
+}

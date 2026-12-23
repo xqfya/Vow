@@ -1,0 +1,10 @@
+// Built with --encrypt by tests/run.rs.
+vow main() uses Console, Env {
+    var out = ""
+    for a in args() { out += "{a}|" }
+    when read_line() { Some(line) => out += "{line}|", None => out += "nothing|" }
+    print(out)
+    // The password must not reach the program.
+    if env("VAULT64_PASSWORD").unwrap_or("") != "" { print("only-with-a-password!") }
+    exit(7)
+}

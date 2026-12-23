@@ -1,0 +1,237 @@
+// vault64 in Vow. Reads and writes the same messages as the Rust original.
+//
+// Every message goes through 8 to 16 homemade cipher layers, picked and ordered at
+// random. The homemade layers are for fun and are not proven secure, so AES-256-GCM
+// wraps the result (and the secret recipe) and detects tampering.
+//
+// v64.2: PREFIX + base64url(salt[16] | nonce[12] | tag[16] | AES(count[1] | recipe[16] | scrambled))
+// v64.1: the same without the homemade layers. Still readable, no longer written.
+
+import "crypto.vow"
+import "unicode.vow"
+import "secret.vow"
+
+const VAULT_V1: String = "v64.1."
+const VAULT_V2: String = "v64.2."
+const VAULT_HEADER: Int = 44
+const MIN_LAYERS: Int = 8
+const MAX_LAYERS: Int = 16
+const RECIPE_SLOT: Int = 17
+const INVALID: String = "That isn't a valid vault64 message."
+const REJECTED: String = "Wrong password, or the message was changed."
+
+// ---- the homemade layers ----
+// Each one can be undone with the same key.
+
+/// Recipes store positions in this list, so only ever add to the end.
+vow layer_names() -> List<String> { ["xor-stream", "substitute", "shuffle", "vigenere", "bit-spin", "rail-fence", "domino"] }
+
+vow lock_layer(id: Int, data: String, key: String) -> String {
+    when id {
+        0 => xor_stream(data, key)
+        1 => substitute(data, keyed_order(key, 256))
+        2 => gather(data, keyed_order(key, data.len()))
+        3 => with_word(data, shake256(key, 31), |b, k| b +% k)
+        4 => with_word(data, shake256(key, 29), |b, k| turn_left(b, (k % 8) as Int))
+        5 => gather(data, rail_order(key, data.len()))
+        _ => domino(data, key)
+    }
+}
+vow unlock_layer(id: Int, data: String, key: String) -> String {
+    when id {
+        0 => xor_stream(data, key)
+        1 => {
+            let order = keyed_order(key, 256)
+            var inverse = filled(256, 0)
+            for i in 0..256 { inverse[order[i]] = i }
+            substitute(data, inverse)
+        }
+        2 => scatter(data, keyed_order(key, data.len()))
+        3 => with_word(data, shake256(key, 31), |b, k| b -% k)
+        4 => with_word(data, shake256(key, 29), |b, k| turn_left(b, 8 - (k % 8) as Int))
+        5 => scatter(data, rail_order(key, data.len()))
+        _ => undomino(data, key)
+    }
+}
+
+vow turn_left(b: U8, by: Int) -> U8 {
+    let twice = b as Int * 257
+    (twice >> (8 - by) & 255) as U8
+}
+
+/// The numbers 0..size in a key-dependent order.
+vow keyed_order(key: String, size: Int) -> List<Int> {
+    let random = shake256(key, size * 4)
+    var order: List<Int> = []
+    order.reserve(size)
+    for i in 0..size { order.push(i) }
+    var i = size - 1
+    while i > 0 {
+        order.swap(i, (read_u32_le(random, i * 4) as Int) % (i + 1))
+        i -= 1
+    }
+    order
+}
+
+/// Zigzag reading order over a key-dependent number of rails.
+vow rail_order(key: String, size: Int) -> List<Int> {
+    let count = 2 + (shake256(key, 1)[0] % 14) as Int
+    let cycle = 2 * (count - 1)
+    var rails: List<List<Int>> = filled(count, [])
+    for i in 0..size {
+        let step = i % cycle
+        rails[min(step, cycle - step)].push(i)
+    }
+    var out: List<Int> = []
+    out.reserve(size)
+    for rail in rails { for i in rail { out.push(i) } }
+    out
+}
+
+vow gather(data: String, order: List<Int>) -> String {
+    var out = ""
+    for from in order { out.push(data[from]) }
+    out
+}
+vow scatter(data: String, order: List<Int>) -> String {
+    var spread: List<U8> = filled(data.len(), 0)
+    for i in 0..data.len() { spread[order[i]] = data[i] }
+    var out = ""
+    for b in spread { out.push(b) }
+    out
+}
+
+vow xor_stream(data: String, key: String) -> String { with_word(data, shake256(key, data.len()), |b, k| b ^ k) }
+
+/// Combines each byte with a repeating secret word.
+vow with_word(data: String, word: String, combine: vow(U8, U8) -> U8) -> String {
+    var out = ""
+    for i in 0..data.len() { out.push(combine(data[i], word[i % word.len()])) }
+    out
+}
+
+vow substitute(data: String, table: List<Int>) -> String {
+    var out = ""
+    for i in 0..data.len() { out.push(table[data[i] as Int] as U8) }
+    out
+}
+
+/// Each byte changes every byte after it.
+vow domino(data: String, key: String) -> String {
+    var previous = shake256(key, 1)[0]
+    var out = ""
+    for i in 0..data.len() {
+        previous = previous +% data[i]
+        out.push(previous)
+    }
+    out
+}
+vow undomino(data: String, key: String) -> String {
+    var previous = shake256(key, 1)[0]
+    var out = ""
+    for i in 0..data.len() {
+        out.push(data[i] -% previous)
+        previous = data[i]
+    }
+    out
+}
+
+// ---- messages ----
+
+record VaultKeys { aes: String, layers: String }
+
+vow derive_keys(password: String, salt: String) -> Result<VaultKeys, String> {
+    if password == "" { return Err("Password can't be empty.") }
+    let normal = when nfc(password) { Some(p) => p, None => return Err("The password is not valid UTF-8 text.") }
+    // N = 2^17: about 128 MB of memory per guess, to slow down password cracking.
+    let bytes = scrypt(normal, salt, 17, 8, 1, 64)
+    Ok(VaultKeys { aes: bytes.slice(0, 32), layers: bytes.slice(32, 64) })
+}
+
+/// No layer repeats back to back.
+vow random_recipe() -> List<Int> uses Env {
+    let count = MIN_LAYERS + random_below(MAX_LAYERS - MIN_LAYERS + 1)
+    var recipe: List<Int> = []
+    while recipe.len() < count {
+        let pick = random_below(layer_names().len())
+        if recipe.len() == 0 || recipe[recipe.len() - 1] != pick { recipe.push(pick) }
+    }
+    recipe
+}
+
+vow layer_key(key: String, position: Int) -> String {
+    var out = key.clone()
+    out.push(position as U8)
+    out
+}
+
+/// Encrypted bytes, and the names of the layers they went through.
+record Sealed { data: String, layers: List<String> }
+
+/// Encrypts any bytes. The result starts with the salt, without a prefix.
+vow vault_seal(plain: String, password: String) -> Result<Sealed, String> uses Env {
+    let salt = random_bytes(16)
+    let nonce = random_bytes(12)
+    let keys = derive_keys(password, salt)?
+    let recipe = random_recipe()
+    var data = plain.clone()
+    for i in 0..recipe.len() { data = lock_layer(recipe[i], data, layer_key(keys.layers, i)) }
+
+    // Fixed-size recipe slot, so the message length doesn't reveal the layer count.
+    var body = ""
+    body.push(recipe.len() as U8)
+    for i in 0..MAX_LAYERS { body.push(if i < recipe.len() { recipe[i] as U8 } else { 0 }) }
+    let locked = aes_gcm_lock(keys.aes, nonce, VAULT_V2, body + data)
+    let names = layer_names()
+    Ok(Sealed { data: salt + nonce + locked.tag + locked.cipher, layers: recipe.map(|id| names[id].clone()) })
+}
+
+vow vault_open(data: String, password: String, prefix: String) -> Result<String, String> {
+    let minimum = VAULT_HEADER + if prefix == VAULT_V2 { RECIPE_SLOT } else { 0 }
+    if data.len() < minimum { return Err(INVALID) }
+    let keys = derive_keys(password, data.slice(0, 16))?
+    let plain = when aes_gcm_unlock(keys.aes, data.slice(16, 28), prefix, data.slice(VAULT_HEADER, data.len()), data.slice(28, VAULT_HEADER)) {
+        Some(p) => p
+        None => return Err(REJECTED)
+    }
+    if prefix != VAULT_V2 { return Ok(plain) }
+    let count = plain[0] as Int
+    if count > MAX_LAYERS { return Err(INVALID) }
+    var out = plain.slice(RECIPE_SLOT, plain.len())
+    for back in 0..count {
+        let i = count - 1 - back
+        let id = plain[1 + i] as Int
+        if id >= layer_names().len() { return Err(INVALID) }
+        out = unlock_layer(id, out, layer_key(keys.layers, i))
+    }
+    Ok(out)
+}
+
+/// Turns text into a message that needs the password to read.
+vow vault_encrypt(text: String, password: String) -> Result<Sealed, String> uses Env {
+    let sealed = vault_seal(text, password)?
+    Ok(Sealed { data: VAULT_V2 + to_base64url(sealed.data), layers: sealed.layers.clone() })
+}
+
+vow vault_decrypt(message: String, password: String) -> Result<String, String> {
+    let m = message.trim()
+    let prefix = if m.starts_with(VAULT_V1) { VAULT_V1 } else if m.starts_with(VAULT_V2) { VAULT_V2 } else { return Err(INVALID) }
+    let data = when from_base64url(m.slice(prefix.len(), m.len())) { Some(d) => d, None => return Err(INVALID) }
+    let text = vault_open(data, password, prefix)?
+    when characters(text) { Some(_) => Ok(text), None => Err(INVALID) }
+}
+
+/// The password from VAULT64_PASSWORD, or else asked for without showing it.
+vow vault_password(twice: Bool) -> Result<String, String> uses Console, Env {
+    let preset = env("VAULT64_PASSWORD").unwrap_or("")
+    if preset != "" { return Ok(preset) }
+    let no_terminal = "Run this in a terminal, or set VAULT64_PASSWORD."
+    var first = ""
+    if !ask_hidden_into("Password (hidden): ", edit first) { return Err(no_terminal) }
+    if twice {
+        var again = ""
+        if !ask_hidden_into("Same password again: ", edit again) { return Err(no_terminal) }
+        if first != again { return Err("Passwords don't match.") }
+    }
+    Ok(first)
+}

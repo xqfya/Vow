@@ -1,0 +1,75 @@
+// The start of every encrypted program. `vow build --encrypt` builds this, then
+// runs it once to make the real thing: a copy of itself with the program,
+// encrypted, at the end. That copy asks for the password, then runs the program.
+//
+// While it runs, the program is an ordinary file in the temporary folder, since
+// Windows has to read it. It is removed as soon as the program ends.
+
+import "vault64.vow"
+
+const LOCK_MARK: String = "VOWLOCK1"
+
+vow own_file() -> Result<String, String> uses Env, File {
+    var path = ""
+    if !program_path_into(edit path) { return Err("cannot find this program's own file") }
+    read_file(path)
+}
+
+/// Where the encrypted part starts, if there is one: bytes, their count, mark.
+vow locked_part(file: String) -> Option<String> {
+    let end = file.len() - 16
+    if end < 0 || !file.has_at(end + 8, LOCK_MARK) { return None }
+    let size = read_u32_le(file, end) as Int
+    if size > end { None } else { Some(file.slice(end - size, end)) }
+}
+
+vow make_locked(own: String, program: String, out: String) -> Result<Unit, String> uses Console, Env, File {
+    let password = vault_password(true)?
+    var data = vault_seal(read_file(program)?, password)?.data.clone()
+    if data.len() > 0xFFFFFFFF { return Err("the program is too big to encrypt") }
+    write_u32_le(edit data, data.len() as U32)
+    write_u32_le(edit data, 0)
+    remove_file(out)
+    if write_program(out, own + data + LOCK_MARK) { Ok(unit()) } else { Err("cannot write {out}") }
+}
+
+vow run_locked(data: String) -> Result<Unit, String> uses Console, Env, File, Process, Clock {
+    let password = vault_password(false)?
+    let program = when vault_open(data, password, VAULT_V2) {
+        Ok(p) => p
+        Err(e) => return Err(if e == REJECTED { "Wrong password, or the program was changed." } else { e })
+    }
+    // The program has no use for the password.
+    set_env("VAULT64_PASSWORD", "")
+    var name = ""
+    let random = random_bytes(12)
+    for i in 0..12 { name.push("abcdefghijklmnop"[(random[i] & 15) as Int]) }
+    let folder = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))
+    let path = "{folder}/vow-{name}{if is_windows() { ".exe" } else { "" }}"
+    if !write_program(path, program) {
+        remove_file(path)
+        return Err("cannot write to {folder}")
+    }
+    var command = [path.clone()]
+    for a in args() { command.push(a.clone()) }
+    let code = run_guarded(command)
+    // Windows can hold on to the file for a moment after the program ends.
+    for i in 0..50 {
+        if remove_file(path) { break }
+        sleep(100)
+    }
+    if code == -1 { return Err("cannot run the program") }
+    exit(code)
+}
+
+vow main() -> Result<Unit, String> uses Console, Env, File, Process, Clock {
+    let own = own_file()?
+    when locked_part(own) {
+        Some(data) => run_locked(data)
+        None => {
+            let list = args()
+            if list.len() != 2 { return Err("this program is damaged") }
+            make_locked(own, list[0], list[1])
+        }
+    }
+}

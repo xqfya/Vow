@@ -9,6 +9,7 @@ import "borrow.vow"
 const RUNTIME: String = embed("../src/runtime.h")
 /// Only programs that use the network, processes or windows get this part.
 const SYSTEM: String = embed("../src/system.h")
+const SECRET: String = embed("../src/secret.h")
 const BUILTINS: String = embed("../lib/builtins.txt")
 
 record Source {
@@ -127,7 +128,8 @@ vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
         }
     }
     let system = if g.out.contains("sys_") { SYSTEM } else { "" }
-    [RUNTIME, system, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
+    let secret = if g.out.contains("secret_") { SECRET } else { "" }
+    [RUNTIME, system, secret, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
 }
 vow gen_main(x: Input, g: edit Gen, f: TFn) {
     g.line("int main(int argc, char **argv) \{\n  vow_init(argc, argv);")

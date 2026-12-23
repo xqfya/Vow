@@ -29,7 +29,7 @@ def must(*cmd):
     if code: sys.exit(f"{' '.join(cmd)}\nexit {code}\n{(out + err).decode(errors='replace')[:3000]}")
     return out, time.perf_counter() - t
 
-files = [f.replace("\\", "/") for d in ("tests/pass", "tests/fail", "tests/panic", "examples", "bench") for f in sorted(glob.glob(d + "/*.vow"))] + ["tests/libs.vow", main]
+files = [f.replace("\\", "/") for d in ("tests/pass", "tests/fail", "tests/panic", "examples", "bench", "tools") for f in sorted(glob.glob(d + "/*.vow"))] + ["tests/libs.vow", "lib/locked.vow", main]
 
 def compare(f, stage1):
     a, b = run(stage0, "emit-c", f), run(stage1, "emit-c", f)

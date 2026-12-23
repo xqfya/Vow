@@ -2,6 +2,7 @@
 //! pass: output must equal the .out file, with no leak or invalid free.
 //! fail: must be rejected with the message on its first line.
 //! panic: must compile, then stop with the message on its first line.
+//! util/locked.vow: must only run with its password when built with --encrypt.
 //! Set VOW_EXE to test another build of the compiler.
 
 use std::io::Write;
@@ -87,4 +88,55 @@ fn fail() {
 #[test]
 fn panic() {
     stops("tests/panic", &["run"], "// panic:", 101);
+}
+
+#[test]
+fn encrypted() {
+    let dir = std::env::temp_dir().join(format!("vow-test-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("temp")).unwrap();
+    let exe = dir.join(format!("locked{}", std::env::consts::EXE_SUFFIX));
+    let start = |program: &std::path::Path, password: &str, args: &[&str]| {
+        let mut c = Command::new(program);
+        c.args(args).env("VAULT64_PASSWORD", password).env("TEMP", dir.join("temp")).env("TMPDIR", dir.join("temp"));
+        let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let _ = c.stdin.take().unwrap().write_all(b"typed");
+        let o = c.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let vow = PathBuf::from(std::env::var("VOW_EXE").unwrap_or(env!("CARGO_BIN_EXE_vow").into()));
+    let path = exe.to_str().unwrap();
+    let built = start(&vow, "pässword", &["--track-memory", "--encrypt", "build", "tests/pass/util/locked.vow", "-o", path]);
+    assert_eq!(built.0, Some(0), "{built:?}");
+
+    // The right password: arguments, input, output and exit code all pass through.
+    let (code, out, err) = start(&exe, "pässword", &["a b", "q\"é*"]);
+    assert_eq!((code, out.as_str()), (Some(7), "a b|q\"é*|typed|\n"), "{err}");
+
+    // The program cannot be read, changed, or run without the password.
+    let bytes = std::fs::read(&exe).unwrap();
+    assert!(!bytes.windows(21).any(|w| w == b"only-with-a-password!"));
+    let (code, out, err) = start(&exe, "wrong", &[]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(err.contains("Wrong password"), "{err}");
+    let mut edited = bytes.clone();
+    let at = bytes.len() - 5000;
+    edited[at] ^= 1;
+    let other = dir.join(format!("edited{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(&exe, &other).unwrap();
+    std::fs::write(&other, edited).unwrap();
+    let (code, out, err) = start(&other, "pässword", &[]);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(err.contains("changed"), "{err}");
+
+    // Without a terminal or a password there is nothing to ask.
+    let (code, _, err) = start(&exe, "", &[]);
+    assert!(code == Some(1) && err.contains("VAULT64_PASSWORD"), "{err}");
+
+    let (code, _, err) = start(&vow, "", &["--encrypt", "run", "tests/pass/util/locked.vow"]);
+    assert!(code == Some(1) && err.contains("only works with `build`"), "{err}");
+
+    // Nothing is left behind, neither the running copy nor the building steps.
+    assert_eq!(std::fs::read_dir(dir.join("temp")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

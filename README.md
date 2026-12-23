@@ -44,6 +44,29 @@ target/release/vow build compiler/main.vow -o vow.exe        # the Vow one
 | `expects`, `promises` | what must be true before and after a call |
 | `pact`, `keeps` | functions a type must have, and a type having them |
 
+## Encrypted programs
+
+```
+vow --encrypt build game.vow -o game.exe
+```
+
+This asks for a password and builds one file that holds the program encrypted.
+Running it asks for the password, then runs the program as usual, with its
+arguments, input and exit code. A wrong password or a changed file stops it. Set
+`VAULT64_PASSWORD` to skip the question, for example in a script.
+
+- Nobody can recover a lost password. Keep the source.
+- While it runs, the program is an ordinary file in the temporary folder, removed
+  when it ends. So this keeps out people without the password, but someone who has
+  it can copy the program. A crash or power cut can leave the file behind.
+- The strength is that of the password. The file can be guessed at offline, and
+  scrypt only makes each guess slow and use 128 MB.
+- Antivirus programs can be suspicious of programs that unpack another one.
+
+The encryption is `lib/vault64.vow`, a port of the Rust tool vault64: 8 to 16
+homemade layers in random order, for fun, inside AES-256-GCM, which does the
+protecting. `tools/vault64.vow` encrypts text and swaps messages with the original.
+
 ## Editor and Windows
 
 ```
@@ -151,8 +174,10 @@ nothing to race on. `break`, `return` and `?` cannot leave one. All of this need
 
 Programs import these from `lib/` when they need them. `system.vow` (HTTPS,
 folders, secrets, starting programs) and `window.vow` (one window, drawn by the
-program) work on Windows only. `json.vow`, `zip.vow` and `sha1.vow` are plain Vow
-and work anywhere. `python tests/selfhost.py` proves that the two compilers agree
+program) work on Windows only. `json.vow`, `zip.vow`, `sha1.vow`, `crypto.vow` (SHA-256,
+scrypt, SHAKE256, AES-256-GCM), `unicode.vow` (NFC) and `vault64.vow` are plain
+Vow. `secret.vow` has random bytes and hidden input. The crypto passes the published
+test vectors, but has not been audited and is not hardened against timing attacks. `python tests/selfhost.py` proves that the two compilers agree
 and that Vow rebuilds itself.
 
 A big example is Vow Launcher, a Minecraft launcher.
@@ -178,7 +203,7 @@ A big example is Vow Launcher, a Minecraft launcher.
 
 ## Licence
 
-MIT (see `LICENSE`).
+MIT (see `LICENSE`). `lib/nfc.txt` is Unicode data, under `lib/nfc.LICENSE`.
 
 ## Speed
 
@@ -204,4 +229,6 @@ change to a compiler, and make the change in both.
 (ownership) -> `codegen` (C). Both compilers have the same passes under the same
 names. They share the library, `lib/prelude.vow` (mostly in Vow), the C bodies of
 builtins, `lib/builtins.txt`, and the C runtime, `src/runtime.h`. Programs that use
-the network, other processes or a window also get `src/system.h`.
+the network, other processes or a window also get `src/system.h`, and programs that
+use `lib/secret.vow` get `src/secret.h`. `--encrypt` also builds `lib/locked.vow`,
+which is part of the compiler and becomes the start of the encrypted program.

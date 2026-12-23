@@ -1,0 +1,20 @@
+// Encrypts text with a password. Same messages as the Rust vault64.
+//     vow build tools/vault64.vow
+//     tools\vault64.exe encrypt "text"
+
+import "../lib/vault64.vow"
+
+vow main() -> Result<Unit, String> uses Console, Env {
+    let list = args()
+    if list.len() != 2 || (list[0] != "encrypt" && list[0] != "decrypt") { return Err("Usage: vault64 encrypt|decrypt \"text\"") }
+    let encrypting = list[0] == "encrypt"
+    let password = vault_password(encrypting)?
+    if encrypting {
+        let sealed = vault_encrypt(list[1], password)?
+        eprint("Random stack ({sealed.layers.len()} layers): {sealed.layers.join(" > ")} > AES-256-GCM")
+        print(sealed.data)
+    } else {
+        print(vault_decrypt(list[1], password)?)
+    }
+    Ok(unit())
+}

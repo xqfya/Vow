@@ -21,8 +21,27 @@ options (before the file):
   --debug          faster builds, slower programs
   --track-memory   report leaks and invalid frees when the program ends
   --window         no console window, for programs that open their own
+  --encrypt        build a program that asks for a password before it runs
 
 Vow needs GCC or Clang. Set VOW_CC to choose one.";
+
+/// Library files the compiler itself builds from, for `--encrypt`.
+const OWN: &str = "<vow>/";
+const OWN_FILES: &[(&str, &str)] = &[
+    ("locked.vow", include_str!("../lib/locked.vow")),
+    ("vault64.vow", include_str!("../lib/vault64.vow")),
+    ("crypto.vow", include_str!("../lib/crypto.vow")),
+    ("unicode.vow", include_str!("../lib/unicode.vow")),
+    ("secret.vow", include_str!("../lib/secret.vow")),
+    ("nfc.txt", include_str!("../lib/nfc.txt")),
+];
+
+fn read_source(path: &str) -> Option<Vec<u8>> {
+    match path.strip_prefix(OWN) {
+        Some(name) => OWN_FILES.iter().find(|f| f.0 == name).map(|f| f.1.into()),
+        None => std::fs::read(path).ok(),
+    }
+}
 
 struct Source {
     path: String,
@@ -83,7 +102,7 @@ fn embed(toks: Vec<Token>, path: &str) -> Result<Vec<Token>, Diag> {
             if let ("embed", [StrTok::Lit(p)]) = (w.as_str(), s.as_slice()) {
                 let p = beside(path, &String::from_utf8_lossy(p));
                 let span = span.to(*end);
-                let Ok(data) = std::fs::read(&p) else { return lexer::err(span, format!("cannot find {p}")) };
+                let Some(data) = read_source(&p) else { return lexer::err(span, format!("cannot find {p}")) };
                 out.push(Token { tok: Tok::Str(vec![StrTok::Lit(data)]), span, nl: *nl });
                 i += 4;
                 continue;
@@ -100,7 +119,7 @@ fn load(path: &str, srcs: &mut Vec<Source>, items: &mut Vec<ast::Item>) -> Resul
     if srcs.iter().any(|s| s.path == path) {
         return Ok(());
     }
-    let text = std::fs::read_to_string(path).unwrap_or_else(|_| fail(format!("cannot read {path}")));
+    let text = read_source(path).and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| fail(format!("cannot read {path}")));
     let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
     let file = srcs.len();
     srcs.push(Source { path: path.into(), text: text.clone() });
@@ -108,7 +127,7 @@ fn load(path: &str, srcs: &mut Vec<Source>, items: &mut Vec<ast::Item>) -> Resul
     for it in parser::parse(&text, toks)? {
         if let ast::Item::Import(p, span) = &it {
             let p = beside(path, p);
-            if !Path::new(&p).is_file() {
+            if !p.starts_with(OWN) && !Path::new(&p).is_file() {
                 return lexer::err(*span, format!("cannot find {p}"));
             }
             load(&p, srcs, items)?;
@@ -250,6 +269,20 @@ fn build(c: &str, out: &Path, debug: bool, track: bool, window: bool) {
     }
 }
 
+/// Builds a program that holds `c`'s program encrypted; see lib/locked.vow.
+fn build_locked(c: &str, out: &Path, debug: bool, track: bool, window: bool) {
+    let part = |n: &str| out.with_extension(format!("{}.{n}{}", std::process::id(), std::env::consts::EXE_SUFFIX));
+    let (plain, lock) = (part("plain"), part("lock"));
+    build(c, &plain, debug, track, window);
+    build(&compile(&format!("{OWN}locked.vow"), true), &lock, false, track, false);
+    let r = Command::new(&lock).arg(&plain).arg(out).status();
+    let _ = std::fs::remove_file(&plain);
+    let _ = std::fs::remove_file(&lock);
+    if !r.is_ok_and(|s| s.success()) {
+        fail("the program was not encrypted");
+    }
+}
+
 fn main() {
     // Deeply nested programs recurse deeply, so use a roomy stack.
     let t = std::thread::Builder::new().stack_size(256 << 20).spawn(cli).unwrap();
@@ -265,12 +298,15 @@ fn cli() {
         let i = args[..end].iter().position(|a| a == n);
         i.map(|i| args.remove(i)).is_some()
     };
-    let (debug, track, window) = (flag("--debug"), flag("--track-memory"), flag("--window"));
+    let (debug, track, window, encrypt) = (flag("--debug"), flag("--track-memory"), flag("--window"), flag("--encrypt"));
     let (Some(cmd), Some(file)) = (args.first(), args.get(1)) else {
         println!("{USAGE}");
         exit(if args.is_empty() { 0 } else { 2 });
     };
     let file = file.as_str();
+    if encrypt && cmd != "build" {
+        fail("`--encrypt` only works with `build`");
+    }
     match cmd.as_str() {
         "check" => {
             compile(file, false);
@@ -283,8 +319,9 @@ fn cli() {
                 Some(a) => fail(format!("unexpected argument `{a}`")),
                 None => Path::new(file).with_extension(std::env::consts::EXE_EXTENSION),
             };
-            build(&compile(file, true), &out, debug, track, window);
-            println!("built {}", out.display());
+            let make = if encrypt { build_locked } else { build };
+            make(&compile(file, true), &out, debug, track, window);
+            println!("built {}{}", out.display(), if encrypt { " (encrypted)" } else { "" });
         }
         "run" => {
             let c = compile(file, true);

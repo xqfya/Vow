@@ -4,5 +4,6 @@ import "../lib/window.vow"
 import "../lib/json.vow"
 import "../lib/zip.vow"
 import "../lib/sha1.vow"
+import "../lib/vault64.vow"
 
 vow main() {}
