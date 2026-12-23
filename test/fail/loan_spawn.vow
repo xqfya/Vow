@@ -1,0 +1,4 @@
+// error: a new thread cannot change
+vow go(f: edit vow()) { f() }
+vow main() uses Thread { var n = 0
+ spawn go(edit || n += 1) }

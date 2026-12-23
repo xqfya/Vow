@@ -1,0 +1,5 @@
+// error: `a` was moved
+vow eat(s: take String) {}
+vow main() uses Console { let a = "x"
+ if 1 < 2 { eat(a) }
+ print(a) }

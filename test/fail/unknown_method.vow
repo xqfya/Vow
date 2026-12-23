@@ -1,0 +1,2 @@
+// error: did you mean `len`
+vow main() { [1].lenn() }

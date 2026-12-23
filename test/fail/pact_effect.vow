@@ -1,0 +1,4 @@
+// error: does not fit the pact
+pact Shape { vow area(s: Self) -> Int }
+Int keeps Shape { vow area(s: Int) -> Int uses Console { 1 } }
+vow main() {}

@@ -1,0 +1,4 @@
+// error: is not part of `Shape`
+pact Shape { }
+Int keeps Shape { vow area(s: Int) -> Int { 1 } }
+vow main() {}

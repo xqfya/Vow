@@ -1,0 +1,4 @@
+// error: was moved
+vow f(a: String, b: take String) {}
+vow main() { let s = "a"
+ f(s, s) }

@@ -1,0 +1,4 @@
+// error: needs a type that keeps `Ordered`
+record P { a: Int }
+vow main() { var xs = [[P { a: 1 }]]
+ xs.sort() }

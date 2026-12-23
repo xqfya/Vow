@@ -1,0 +1,8 @@
+// error: unknown type `Chek`
+choice Note {
+    One(Int)
+    Two(Chek, String)
+}
+vow f(n: Note) {}
+vow g(n: Note) {}
+vow main() {}

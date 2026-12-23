@@ -1,0 +1,4 @@
+// error: cannot change a variable that belongs
+vow f(n: edit Int) {}
+vow main() uses Thread { var n = 0
+ spawn f(edit n) }

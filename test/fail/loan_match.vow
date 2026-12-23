@@ -1,0 +1,3 @@
+// error: can only be called or passed on
+vow go(f: edit vow()) { when f { g => g() } }
+vow main() { go(edit || {}) }

@@ -1,0 +1,3 @@
+// error: can never match
+vow main() { when true { _ => {}
+ true => {} } }

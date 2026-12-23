@@ -1,0 +1,3 @@
+// error: shared by every iteration
+vow go(f: edit vow(Int)) uses Thread { for i in parallel 0..9 { f(i) } }
+vow main() uses Thread { go(edit |i| {}) }

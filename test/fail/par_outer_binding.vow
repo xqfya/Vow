@@ -1,0 +1,4 @@
+// error: shared by every iteration
+vow main() uses Thread { var o = Some(1)
+ when edit o { Some(x) => { for i in parallel 0..9 { x += i } }
+ None => {} } }

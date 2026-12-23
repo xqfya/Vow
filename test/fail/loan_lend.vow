@@ -1,0 +1,4 @@
+// error: can only be called or passed on
+vow par(f: vow(Int)) uses Thread { for i in parallel 0..9 { f(i) } }
+vow go(f: edit vow(Int)) uses Thread { par(f) }
+vow main() uses Thread { go(edit |i| {}) }

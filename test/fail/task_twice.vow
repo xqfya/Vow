@@ -1,0 +1,5 @@
+// error: `t` was moved
+vow f() {}
+vow main() uses Thread { let t = spawn f()
+ t.wait()
+ t.wait() }

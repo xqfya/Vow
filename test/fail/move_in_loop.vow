@@ -1,0 +1,4 @@
+// error: `a` is moved in this loop
+vow eat(s: take String) {}
+vow main() { let a = "x"
+ for i in 0..3 { eat(a) } }

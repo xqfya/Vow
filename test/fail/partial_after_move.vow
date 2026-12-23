@@ -1,0 +1,6 @@
+// error: was moved
+record P { a: String }
+vow eat(p: take P) {}
+vow main() { var p = P { a: "x" }
+ eat(p)
+ p.a = "y" }

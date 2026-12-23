@@ -1,0 +1,2 @@
+// error: needs a function call
+vow main() uses Thread { spawn [1] }

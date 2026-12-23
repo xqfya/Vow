@@ -1,0 +1,2 @@
+// error: `parallel` uses Thread
+vow main() { for i in parallel 0..9 {} }

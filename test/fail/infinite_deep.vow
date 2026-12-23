@@ -1,0 +1,5 @@
+// error: infinite size
+record A { b: List<B> }
+record B { c: C }
+record C { b: B }
+vow main() { let x: Option<A> = None }

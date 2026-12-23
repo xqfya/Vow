@@ -1,0 +1,5 @@
+// error: already keeps
+pact Shape { }
+Int keeps Shape {}
+Int keeps Shape {}
+vow main() {}

@@ -1,0 +1,4 @@
+// error: shared by every iteration
+vow f(n: edit Int) uses Thread { for i in parallel 0..9 { n = i } }
+vow main() uses Thread { var n = 0
+ f(edit n) }

@@ -1,0 +1,4 @@
+// error: unknown pact `Shpe`
+pact Shape { }
+vow f<T: Shpe>(x: T) {}
+vow main() {}

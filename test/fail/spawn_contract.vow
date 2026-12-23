@@ -1,0 +1,4 @@
+// error: a contract cannot use Thread
+vow g() -> Bool { true }
+vow f() expects (spawn g()).wait() {}
+vow main() { f() }

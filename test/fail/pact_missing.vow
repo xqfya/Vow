@@ -1,0 +1,4 @@
+// error: does not define `area`
+pact Shape { vow area(s: Self) -> Int }
+Int keeps Shape {}
+vow main() {}

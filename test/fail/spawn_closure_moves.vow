@@ -1,0 +1,5 @@
+// error: `s` was moved
+vow go(f: vow() -> Int) -> Int { f() }
+vow main() uses Thread, Console { let s = "a{1}"
+ let t = spawn go(|| s.len())
+ print(s) }
