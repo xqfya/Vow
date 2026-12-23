@@ -1,0 +1,4 @@
+vow triple(x: Int) -> Int { x * 3 }
+Some("a b") None true
+-1 false false
+a ["b", "c"] a::b::c true false

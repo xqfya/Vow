@@ -1,0 +1,3 @@
+// panic: not met by the caller
+vow f(x: Int) expects x > 0 {}
+vow main() { f(0) }

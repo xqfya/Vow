@@ -1,0 +1,98 @@
+// Every allocation here must be freed exactly once.
+record P { name: String, tags: List<String> }
+
+vow text(n: Int) -> String { "value number {n}" }
+vow eat(s: take String) -> Int { s.len() }
+
+vow maybe(n: Int) -> Int {
+    let s = text(n)
+    if n > 2 { return eat(s) }
+    if n == 1 { eat(s) } else { 0 }
+}
+
+vow reuse() -> String {
+    var s = text(1)
+    for i in 0..3 {
+        eat(s)
+        s = text(i)
+    }
+    s
+}
+
+vow early(n: Int) -> Result<P, String> {
+    // The first field is built before the second one fails.
+    Ok(P { name: text(n), tags: [text(1), check(n)?] })
+}
+vow check(n: Int) -> Result<String, String> {
+    if n > 0 { Ok(text(n)) } else { Err(text(-1)) }
+}
+vow opt(n: Int) -> Option<String> {
+    let keep = text(5)
+    let a = if n > 0 { Some(text(n)) } else { None }?
+    Some(a + keep)
+}
+
+vow loops() -> Int {
+    var total = 0
+    for i in 0..10 {
+        let s = text(i)
+        if i == 2 { continue }
+        if i == 5 { break }
+        total += eat(s)
+    }
+    while true {
+        let t = [text(1), text(2)]
+        total += t.len()
+        if total > 60 { break }
+    }
+    total
+}
+
+vow main() uses Console {
+    for i in 0..4 { print("{i}: {maybe(i)}") }
+    print(reuse())
+    print("{early(1)}")
+    print("{early(0)}")
+    print("{opt(1)} {opt(0)}")
+    print("{loops()}")
+
+    // match own / mut / borrow
+    var o = Some(text(9))
+    when o { Some(s) => print("see {s}"), None => {} }
+    when edit o { Some(s) => s += "!", None => {} }
+    when take o { Some(s) => print("took {s}"), None => {} }
+    o = Some("again")
+    print("{o}")
+
+    // only part of a value is taken
+    when take Some(P { name: text(1), tags: [text(2)] }) {
+        Some(p) => print(p.name)
+        None => {}
+    }
+    let r: Result<Option<String>, String> = Ok(Some(text(3)))
+    when take r { Ok(Some(_)) => print("dropped"), _ => {} }
+
+    // places
+    var ps = [P { name: text(1), tags: [] }, P { name: text(2), tags: [text(3)] }]
+    for p in edit ps { p.tags.push(p.name.clone()) }
+    ps[0].name = "new"
+    let old = replace(edit ps[1].name, "swapped")
+    ps.swap(0, 1)
+    print("{old} {ps}")
+    let last = ps.pop()
+    print("{last} {ps.len()}")
+    ps.clear()
+
+    // clone, compare
+    let a = [[text(1)], [], [text(2), text(3)]]
+    let b = a.clone()
+    print("{a == b} {a != b} {hash(a) == hash(b)}")
+    let shadow = text(1)
+    let shadow = shadow + "?"
+    print(shadow)
+    text(100)
+    var self_ref = [1, 2, 3]
+    self_ref.push(self_ref.len())
+    self_ref[0] = self_ref[3] + self_ref[1]
+    print("{self_ref}")
+}

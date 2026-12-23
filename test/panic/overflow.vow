@@ -1,0 +1,3 @@
+// panic: number out of range
+vow main() { var x = 9223372036854775807
+ x += 1 }

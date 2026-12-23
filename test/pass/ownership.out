@@ -1,0 +1,19 @@
+0: 0
+1: 14
+2: 0
+3: 14
+value number 2
+Ok(P { name: "value number 1", tags: ["value number 1", "value number 1"] })
+Err("value number -1")
+Some("value number 1value number 5") None
+62
+see value number 9
+took value number 9!
+Some("again")
+value number 1
+dropped
+value number 2 [P { name: "swapped", tags: ["value number 3", "value number 2"] }, P { name: "new", tags: ["value number 1"] }]
+Some(P { name: "new", tags: ["value number 1"] }) 1
+true false true
+value number 1?
+[5, 2, 3, 3]

@@ -1,0 +1,5 @@
+// panic: this pointer is null
+import "../../lib/ffi.vow"
+vow gone(p: MutPtr<Int>) { }
+vow main() uses Foreign { let p: MutPtr<Int> = null_mut()
+    let h = unsafe { own(p, gone) } }

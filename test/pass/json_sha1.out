@@ -1,0 +1,28 @@
+{
+  "a": [
+    1,
+    -2.5e3,
+    true,
+    null
+  ],
+  "b": "x\né😀\"",
+  "c": {},
+  "id": 12345678901234567890
+}
+x
+é😀" 4 . 12345678901234567890 1
+true
+: unexpected text at byte 0
+[1,]: unexpected text at byte 3
+{"a"}: expected `:` at byte 4
+[1: expected a closing bracket at byte 2
+"x: text without an end
+tru: unexpected text at byte 0
+1 2: unexpected text at byte 2
+"\q": unknown escape at byte 3
+[1 2]: expected a closing bracket at byte 3
+-: unexpected text at byte 0
+nested too deeply
+da39a3ee5e6b4b0d3255bfef95601890afd80709
+a9993e364706816aba3e25717850c26c9cd0d89d
+3150343bf25994d9a2c87daf6f592fae154499de

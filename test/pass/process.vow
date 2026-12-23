@@ -1,0 +1,10 @@
+const SELF: String = embed("util/shared.vow")
+
+vow main() uses Console, Env, Process, File {
+    print("{SELF.trim()}")
+    set_env("VOW_TEST_VAR", "a b")
+    print("{env("VOW_TEST_VAR")} {env("VOW_NO_SUCH_VAR")} {process_id() > 0}")
+    print("{run_command(["vow-no-such-program"])} {file_exists("no/such")} {remove_file("no/such")}")
+    var xs = ["a", "b", "c"]
+    print("{xs.remove(0)} {xs} {"a.b.c".replace_all(".", "::")} {"abc".has_at(1, "bc")} {"abc".has_at(2, "cd")}")
+}

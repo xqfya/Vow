@@ -1,0 +1,3 @@
+// panic: out of memory
+vow main() { var xs = [1]
+ xs.reserve(9223372036854775807) }

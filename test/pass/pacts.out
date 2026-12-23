@@ -1,0 +1,6 @@
+circle of 12.0 / shape of 9.0
+15.0 Square { side: 4.0, tag: "big" }
+t1 shape of 14.0
+[2.0, 3.0, 4.0] true 29.0
+false true Rank { n: 1 } true
+true false true -1

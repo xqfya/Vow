@@ -1,0 +1,3 @@
+// panic: condition was broken
+vow f(x: Int) -> Int promises result > x { x }
+vow main() { f(0) }

@@ -1,0 +1,5 @@
+// panic: this pointer is null
+import "../../lib/ffi.vow"
+extern record P { x: I32, y: I32 }
+vow main() uses Foreign { let p: MutPtr<P> = null_mut()
+    unsafe { (*p).y = 3 } }

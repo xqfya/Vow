@@ -1,0 +1,4 @@
+// panic: boom
+vow f() { panic("boom") }
+vow main() uses Thread { let t = spawn f()
+ t.wait() }

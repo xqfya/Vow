@@ -1,0 +1,4 @@
+// panic: index -1 is outside
+vow main() { let xs = [1]
+ let i = -1
+ let y = xs[i] }

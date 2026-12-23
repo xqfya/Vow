@@ -1,0 +1,4 @@
+// panic: the channel is closed
+vow main() uses Thread { let c: Channel<Int> = channel(1)
+ c.close()
+ c.send(1) }

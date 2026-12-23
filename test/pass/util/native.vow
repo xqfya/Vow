@@ -1,0 +1,59 @@
+import "../../../lib/ffi.vow"
+
+extern record Small { x: I32, y: I32 }
+extern record Big { x: Float, y: Float, z: Float }
+extern record Single { r: F32 }
+extern record Odd { a: U8, b: U8, c: U8 }
+
+vow visit(s: Small, data: Ptr<Unit>) -> Small uses Foreign {
+    unsafe { *(data as MutPtr<Int>) += 1 }
+    Small { x: s.x + 1, y: 2 }
+}
+
+vow look(path: String) -> Result<Symbol<extern vow(I32, I32) -> I32>, String> uses Foreign {
+    let lib = open_library(path)?
+    unsafe { lib.symbol("add") }
+}
+
+vow main() -> Result<Unit, String> uses Console, Env, Foreign {
+    let path = args()[0].clone()
+    let lib = open_library(path)?
+
+    let add: Symbol<extern vow(I32, I32) -> I32> = unsafe { lib.symbol("add")? }
+    let flip: Symbol<extern vow(Small) -> Small> = unsafe { lib.symbol("flip")? }
+    let scale: Symbol<extern vow(Big, Float) -> Big> = unsafe { lib.symbol("scale")? }
+    let halve: Symbol<extern vow(Single) -> Single> = unsafe { lib.symbol("halve")? }
+    let next: Symbol<extern vow(Odd) -> Odd> = unsafe { lib.symbol("next")? }
+    let even: Symbol<extern vow(I32) -> Bool> = unsafe { lib.symbol("is_even")? }
+    let many: Symbol<extern vow(I8, U16, F32, Float, Int, Small, Big) -> Int> = unsafe { lib.symbol("many")? }
+    let each: Symbol<extern vow(Int, extern vow(Small, Ptr<Unit>) -> Small, MutPtr<Unit>) -> Int> = unsafe { lib.symbol("each")? }
+    let answer: Symbol<MutPtr<I32>> = unsafe { lib.symbol("answer")? }
+    unsafe {
+        print("{add.call(2, 3)} {flip.call(Small { x: 1, y: 2 })}")
+        print("{scale.call(Big { x: 1, y: 2, z: 3 }, 2)} {halve.call(Single { r: 5 })}")
+        print("{next.call(Odd { a: 1, b: 2, c: 3 })} {even.call(4)} {even.call(5)}")
+        print("{many.call(-1, 2, 3, 4, 5, Small { x: 6, y: 7 }, Big { x: 0, y: 0, z: 8 })}")
+        var calls = 0
+        print("{each.call(4, visit, pointer_to(edit calls) as MutPtr<Unit>)} {calls}")
+        *answer.call += 1
+        print("{*answer.call}")
+    }
+
+    let missing: Result<Symbol<Ptr<U8>>, String> = unsafe { lib.symbol("nothing") }
+    when missing {
+        Ok(_) => print("found?")
+        Err(e) => print(if e.replace_all("has no `nothing`", "") != e { "missing symbol" } else { e.clone() })
+    }
+    for bad in ["", "no-such-library.dll", "./no/such.dll", "a\0b", args()[1].clone()] {
+        when open_library(bad) {
+            Ok(_) => print("loaded?")
+            Err(e) => print(e.replace_all(args()[1], "FILE"))
+        }
+    }
+
+    // A symbol keeps its library loaded after the library itself is gone.
+    let kept = look(path)?
+    print("unloaded: {unload(lib)}")
+    unsafe { print("{kept.call(20, 22)} {add.call(1, 1)}") }
+    Ok({})
+}

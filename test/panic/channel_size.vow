@@ -1,0 +1,2 @@
+// panic: room for at least one
+vow main() uses Thread { let c: Channel<Int> = channel(0) }

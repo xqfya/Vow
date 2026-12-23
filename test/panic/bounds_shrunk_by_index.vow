@@ -1,0 +1,5 @@
+// panic: index 0 is outside a length of 0
+vow drain(xs: edit List<String>) -> Int { xs.clear()
+ 0 }
+vow main() { var xs = ["a{1}"]
+ xs[drain(edit xs)] = "b" }
