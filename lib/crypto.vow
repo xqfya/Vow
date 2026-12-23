@@ -1,0 +1,502 @@
+// SHA-256, HMAC, PBKDF2, scrypt, SHAKE256, AES-256-GCM and base64url, in plain
+// Vow. Text and bytes are both `String` here. The results match the published
+// test vectors, but nobody has audited this code, and AES looks up tables, so
+// it does not hide its timing from other programs on the same computer.
+
+vow rotate_left(x: U32, by: Int) -> U32 { x << by | x >> (32 - by) }
+
+vow read_u32(s: String, at: Int) -> U32 { (s[at] as U32) << 24 | (s[at + 1] as U32) << 16 | (s[at + 2] as U32) << 8 | (s[at + 3] as U32) }
+vow write_u32(out: edit String, x: U32) { for i in 0..4 { out.push((x >> (24 - i * 8) & 255) as U8) } }
+vow read_u32_le(s: String, at: Int) -> U32 { (s[at + 3] as U32) << 24 | (s[at + 2] as U32) << 16 | (s[at + 1] as U32) << 8 | (s[at] as U32) }
+vow write_u32_le(out: edit String, x: U32) { for i in 0..4 { out.push((x >> (i * 8) & 255) as U8) } }
+
+vow zeros(count: Int) -> String {
+    var out = ""
+    for i in 0..count { out.push(0) }
+    out
+}
+
+/// Compares without stopping at the first difference.
+vow same_bytes(a: String, b: String) -> Bool {
+    if a.len() != b.len() { return false }
+    var diff: U8 = 0
+    for i in 0..a.len() { diff = diff | (a[i] ^ b[i]) }
+    diff == 0
+}
+
+// ---- SHA-256 ----
+
+vow sha256(text: String) -> String {
+    var h: List<U32> = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    let k: List<U32> = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+    var w: List<U32> = filled(64, 0)
+    let full = text.len() / 64
+    for b in 0..full { sha256_block(edit h, edit w, k, text, b * 64) }
+    // The rest, a 1 bit, zeros, and the length in bits.
+    var tail = text.slice(full * 64, text.len())
+    tail.push(0x80)
+    while tail.len() % 64 != 56 { tail.push(0) }
+    let bits = (text.len() as U64) * 8
+    for i in 0..8 { tail.push((bits >> (56 - i * 8) & 255) as U8) }
+    for b in 0..tail.len() / 64 { sha256_block(edit h, edit w, k, tail, b * 64) }
+    var out = ""
+    for x in h { write_u32(edit out, x) }
+    out
+}
+vow sha256_block(h: edit List<U32>, w: edit List<U32>, k: List<U32>, s: String, at: Int) {
+    for i in 0..16 { w[i] = read_u32(s, at + i * 4) }
+    for i in 16..64 {
+        let a = w[i - 15]
+        let b = w[i - 2]
+        let s0 = rotate_left(a, 25) ^ rotate_left(a, 14) ^ a >> 3
+        let s1 = rotate_left(b, 15) ^ rotate_left(b, 13) ^ b >> 10
+        w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var last = h[7]
+    for i in 0..64 {
+        let s1 = rotate_left(e, 26) ^ rotate_left(e, 21) ^ rotate_left(e, 7)
+        let t1 = last +% s1 +% (e & f ^ ~e & g) +% k[i] +% w[i]
+        let s0 = rotate_left(a, 30) ^ rotate_left(a, 19) ^ rotate_left(a, 10)
+        let t2 = s0 +% (a & b ^ a & c ^ b & c)
+        last = g
+        g = f
+        f = e
+        e = d +% t1
+        d = c
+        c = b
+        b = a
+        a = t1 +% t2
+    }
+    h[0] = h[0] +% a
+    h[1] = h[1] +% b
+    h[2] = h[2] +% c
+    h[3] = h[3] +% d
+    h[4] = h[4] +% e
+    h[5] = h[5] +% f
+    h[6] = h[6] +% g
+    h[7] = h[7] +% last
+}
+
+vow hmac_sha256(key: String, text: String) -> String {
+    var k = if key.len() > 64 { sha256(key) } else { key.clone() }
+    while k.len() < 64 { k.push(0) }
+    var inner = ""
+    var outer = ""
+    for i in 0..64 {
+        inner.push(k[i] ^ 0x36)
+        outer.push(k[i] ^ 0x5c)
+    }
+    sha256(outer + sha256(inner + text))
+}
+
+vow pbkdf2_sha256(password: String, salt: String, rounds: Int, size: Int) -> String
+    expects rounds > 0 && size >= 0
+{
+    var out = ""
+    var block: U32 = 1
+    while out.len() < size {
+        var first = salt.clone()
+        write_u32(edit first, block)
+        var u = hmac_sha256(password, first)
+        var t: List<U8> = []
+        for i in 0..32 { t.push(u[i]) }
+        for r in 1..rounds {
+            u = hmac_sha256(password, u)
+            for i in 0..32 { t[i] = t[i] ^ u[i] }
+        }
+        for b in t { out.push(b) }
+        block += 1
+    }
+    out.slice(0, size)
+}
+
+// ---- scrypt ----
+
+/// A slow key from a password. Uses 128 * r * 2^log_n bytes of memory.
+vow scrypt(password: String, salt: String, log_n: Int, r: Int, p: Int, size: Int) -> String
+    expects log_n > 0 && log_n < 32 && r > 0 && p > 0
+{
+    let n = 1 << log_n
+    let width = 32 * r
+    let start = pbkdf2_sha256(password, salt, 1, p * width * 4)
+    var mixed = ""
+    var v: List<U32> = filled(n * width, 0)
+    var y: List<U32> = filled(width, 0)
+    var s: List<U32> = filled(16, 0)
+    for part in 0..p {
+        var x: List<U32> = []
+        for i in 0..width { x.push(read_u32_le(start, (part * width + i) * 4)) }
+        for i in 0..n {
+            let at = i * width
+            for k in 0..width { v[at + k] = x[k] }
+            block_mix(edit x, edit y, edit s, r)
+        }
+        for i in 0..n {
+            let at = ((x[width - 16] as Int) & (n - 1)) * width
+            for k in 0..width { x[k] = x[k] ^ v[at + k] }
+            block_mix(edit x, edit y, edit s, r)
+        }
+        for word in x { write_u32_le(edit mixed, word) }
+    }
+    pbkdf2_sha256(password, mixed, 1, size)
+}
+vow block_mix(x: edit List<U32>, y: edit List<U32>, s: edit List<U32>, r: Int) {
+    for i in 0..16 { s[i] = x[(2 * r - 1) * 16 + i] }
+    for b in 0..2 * r {
+        salsa20_8(edit s, x, b * 16)
+        let to = (b / 2 + b % 2 * r) * 16
+        for i in 0..16 { y[to + i] = s[i] }
+    }
+    for i in 0..32 * r { x[i] = y[i] }
+}
+/// x = Salsa20/8(x ^ b[at..at + 16])
+vow salsa20_8(x: edit List<U32>, b: List<U32>, at: Int) {
+    var s0 = x[0] ^ b[at + 0]
+    var s1 = x[1] ^ b[at + 1]
+    var s2 = x[2] ^ b[at + 2]
+    var s3 = x[3] ^ b[at + 3]
+    var s4 = x[4] ^ b[at + 4]
+    var s5 = x[5] ^ b[at + 5]
+    var s6 = x[6] ^ b[at + 6]
+    var s7 = x[7] ^ b[at + 7]
+    var s8 = x[8] ^ b[at + 8]
+    var s9 = x[9] ^ b[at + 9]
+    var s10 = x[10] ^ b[at + 10]
+    var s11 = x[11] ^ b[at + 11]
+    var s12 = x[12] ^ b[at + 12]
+    var s13 = x[13] ^ b[at + 13]
+    var s14 = x[14] ^ b[at + 14]
+    var s15 = x[15] ^ b[at + 15]
+    x[0] = s0
+    x[1] = s1
+    x[2] = s2
+    x[3] = s3
+    x[4] = s4
+    x[5] = s5
+    x[6] = s6
+    x[7] = s7
+    x[8] = s8
+    x[9] = s9
+    x[10] = s10
+    x[11] = s11
+    x[12] = s12
+    x[13] = s13
+    x[14] = s14
+    x[15] = s15
+    for round in 0..4 {
+        s4 = s4 ^ rotate_left(s0 +% s12, 7)
+        s8 = s8 ^ rotate_left(s4 +% s0, 9)
+        s12 = s12 ^ rotate_left(s8 +% s4, 13)
+        s0 = s0 ^ rotate_left(s12 +% s8, 18)
+        s9 = s9 ^ rotate_left(s5 +% s1, 7)
+        s13 = s13 ^ rotate_left(s9 +% s5, 9)
+        s1 = s1 ^ rotate_left(s13 +% s9, 13)
+        s5 = s5 ^ rotate_left(s1 +% s13, 18)
+        s14 = s14 ^ rotate_left(s10 +% s6, 7)
+        s2 = s2 ^ rotate_left(s14 +% s10, 9)
+        s6 = s6 ^ rotate_left(s2 +% s14, 13)
+        s10 = s10 ^ rotate_left(s6 +% s2, 18)
+        s3 = s3 ^ rotate_left(s15 +% s11, 7)
+        s7 = s7 ^ rotate_left(s3 +% s15, 9)
+        s11 = s11 ^ rotate_left(s7 +% s3, 13)
+        s15 = s15 ^ rotate_left(s11 +% s7, 18)
+        s1 = s1 ^ rotate_left(s0 +% s3, 7)
+        s2 = s2 ^ rotate_left(s1 +% s0, 9)
+        s3 = s3 ^ rotate_left(s2 +% s1, 13)
+        s0 = s0 ^ rotate_left(s3 +% s2, 18)
+        s6 = s6 ^ rotate_left(s5 +% s4, 7)
+        s7 = s7 ^ rotate_left(s6 +% s5, 9)
+        s4 = s4 ^ rotate_left(s7 +% s6, 13)
+        s5 = s5 ^ rotate_left(s4 +% s7, 18)
+        s11 = s11 ^ rotate_left(s10 +% s9, 7)
+        s8 = s8 ^ rotate_left(s11 +% s10, 9)
+        s9 = s9 ^ rotate_left(s8 +% s11, 13)
+        s10 = s10 ^ rotate_left(s9 +% s8, 18)
+        s12 = s12 ^ rotate_left(s15 +% s14, 7)
+        s13 = s13 ^ rotate_left(s12 +% s15, 9)
+        s14 = s14 ^ rotate_left(s13 +% s12, 13)
+        s15 = s15 ^ rotate_left(s14 +% s13, 18)
+    }
+    x[0] = x[0] +% s0
+    x[1] = x[1] +% s1
+    x[2] = x[2] +% s2
+    x[3] = x[3] +% s3
+    x[4] = x[4] +% s4
+    x[5] = x[5] +% s5
+    x[6] = x[6] +% s6
+    x[7] = x[7] +% s7
+    x[8] = x[8] +% s8
+    x[9] = x[9] +% s9
+    x[10] = x[10] +% s10
+    x[11] = x[11] +% s11
+    x[12] = x[12] +% s12
+    x[13] = x[13] +% s13
+    x[14] = x[14] +% s14
+    x[15] = x[15] +% s15
+}
+
+// ---- SHAKE256 ----
+
+/// `size` endless-looking bytes that depend on `text`.
+vow shake256(text: String, size: Int) -> String {
+    let rate = 136
+    var a: List<U64> = filled(25, 0)
+    var padded = text.clone()
+    padded.push(0x1f)
+    while padded.len() % rate != 0 { padded.push(0) }
+    let blocks = padded.len() / rate
+    for b in 0..blocks {
+        for i in 0..rate / 8 {
+            let at = b * rate + i * 8
+            a[i] = a[i] ^ ((read_u32_le(padded, at + 4) as U64) << 32 | (read_u32_le(padded, at) as U64))
+        }
+        if b == blocks - 1 { a[16] = a[16] ^ 0x8000000000000000 }
+        keccak(edit a)
+    }
+    var out = ""
+    while true {
+        for i in 0..rate {
+            if out.len() == size { return out }
+            out.push((a[i / 8] >> (i % 8 * 8) & 255) as U8)
+        }
+        keccak(edit a)
+    }
+}
+vow keccak(a: edit List<U64>) {
+    let constants: List<U64> = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000, 0x000000000000808b, 0x0000000080000001,
+        0x8000000080008081, 0x8000000000008009, 0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
+        0x000000000000800a, 0x800000008000000a, 0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+    ]
+    let turns = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44]
+    let places = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1]
+    var c: List<U64> = filled(5, 0)
+    for constant in constants {
+        for i in 0..5 { c[i] = a[i] ^ a[i + 5] ^ a[i + 10] ^ a[i + 15] ^ a[i + 20] }
+        for i in 0..5 {
+            let next = c[(i + 1) % 5]
+            let d = c[(i + 4) % 5] ^ (next << 1 | next >> 63)
+            for k in 0..5 { a[k * 5 + i] = a[k * 5 + i] ^ d }
+        }
+        var moving = a[1]
+        for i in 0..24 {
+            let place = places[i]
+            let kept = a[place]
+            a[place] = moving << turns[i] | moving >> (64 - turns[i])
+            moving = kept
+        }
+        for row in 0..5 {
+            for i in 0..5 { c[i] = a[row * 5 + i] }
+            for i in 0..5 { a[row * 5 + i] = c[i] ^ ~c[(i + 1) % 5] & c[(i + 2) % 5] }
+        }
+        a[0] = a[0] ^ constant
+    }
+}
+
+// ---- AES-256-GCM ----
+
+record Aes { keys: List<U32>, sbox: List<U32>, mix: List<U32> }
+
+vow double_byte(x: U32) -> U32 { (x << 1 ^ (if x & 128 != 0 { 0x11b } else { 0 })) & 255 }
+
+vow new_aes(key: String) -> Aes
+    expects key.len() == 32
+{
+    // Powers of 3 visit every byte but 0, and give each one its inverse.
+    var power: List<U32> = filled(256, 0)
+    var log = filled(256, 0)
+    var x: U32 = 1
+    for i in 0..255 {
+        power[i] = x
+        log[x as Int] = i
+        x = x ^ double_byte(x)
+    }
+    var sbox: List<U32> = []
+    for i in 0..256 {
+        let b: U32 = if i == 0 { 0 } else { power[(255 - log[i]) % 255] }
+        let twice = b | b << 8
+        sbox.push((b ^ twice >> 7 ^ twice >> 6 ^ twice >> 5 ^ twice >> 4 ^ 0x63) & 255)
+    }
+    var mix: List<U32> = []
+    for s in sbox { mix.push(double_byte(s) << 24 | s << 16 | s << 8 | (double_byte(s) ^ s)) }
+    var keys: List<U32> = []
+    for i in 0..8 { keys.push(read_u32(key, i * 4)) }
+    var round: U32 = 1
+    for i in 8..60 {
+        var t = keys[i - 1]
+        if i % 8 == 0 {
+            t = sub_word(sbox, rotate_left(t, 8)) ^ round << 24
+            round = double_byte(round)
+        } else if i % 8 == 4 {
+            t = sub_word(sbox, t)
+        }
+        keys.push(keys[i - 8] ^ t)
+    }
+    Aes { keys: keys, sbox: sbox, mix: mix }
+}
+vow sub_word(sbox: List<U32>, x: U32) -> U32 { pick_word(sbox, x, x, x, x) }
+/// Looks up one byte of each word, from the highest byte to the lowest.
+vow pick_word(sbox: List<U32>, a: U32, b: U32, c: U32, d: U32) -> U32 {
+    sbox[(a >> 24) as Int] << 24 | sbox[(b >> 16 & 255) as Int] << 16 | sbox[(c >> 8 & 255) as Int] << 8 | sbox[(d & 255) as Int]
+}
+vow mix_word(t: List<U32>, a: U32, b: U32, c: U32, d: U32) -> U32 {
+    t[(a >> 24) as Int] ^ rotate_left(t[(b >> 16 & 255) as Int], 24) ^ rotate_left(t[(c >> 8 & 255) as Int], 16) ^ rotate_left(t[(d & 255) as Int], 8)
+}
+/// Encrypts the four words of one block.
+vow aes_block(aes: Aes, s: edit List<U32>) {
+    var a = s[0] ^ aes.keys[0]
+    var b = s[1] ^ aes.keys[1]
+    var c = s[2] ^ aes.keys[2]
+    var d = s[3] ^ aes.keys[3]
+    for round in 1..14 {
+        let at = round * 4
+        let na = mix_word(aes.mix, a, b, c, d) ^ aes.keys[at]
+        let nb = mix_word(aes.mix, b, c, d, a) ^ aes.keys[at + 1]
+        let nc = mix_word(aes.mix, c, d, a, b) ^ aes.keys[at + 2]
+        d = mix_word(aes.mix, d, a, b, c) ^ aes.keys[at + 3]
+        a = na
+        b = nb
+        c = nc
+    }
+    s[0] = pick_word(aes.sbox, a, b, c, d) ^ aes.keys[56]
+    s[1] = pick_word(aes.sbox, b, c, d, a) ^ aes.keys[57]
+    s[2] = pick_word(aes.sbox, c, d, a, b) ^ aes.keys[58]
+    s[3] = pick_word(aes.sbox, d, a, b, c) ^ aes.keys[59]
+}
+
+/// The key stream for `text`, starting at block `counter`, mixed into it.
+vow gcm_stream(aes: Aes, nonce: String, counter: U32, text: String) -> String {
+    var out = ""
+    var s: List<U32> = filled(4, 0)
+    var count = counter
+    for i in 0..text.len() {
+        if i % 16 == 0 {
+            for k in 0..3 { s[k] = read_u32(nonce, k * 4) }
+            s[3] = count
+            aes_block(aes, edit s)
+            count = count +% 1
+        }
+        out.push(text[i] ^ (s[i % 16 / 4] >> (24 - i % 4 * 8) & 255) as U8)
+    }
+    out
+}
+
+record Ghash { h1: U64, h0: U64, y1: U64, y0: U64 }
+
+vow ghash_block(g: edit Ghash, hi: U64, lo: U64) {
+    let y1 = g.y1 ^ hi
+    let y0 = g.y0 ^ lo
+    var z1: U64 = 0
+    var z0: U64 = 0
+    var v1 = g.h1
+    var v0 = g.h0
+    for i in 0..128 {
+        let bit = if i < 64 { y1 >> (63 - i) & 1 } else { y0 >> (127 - i) & 1 }
+        let use_it = 0 -% bit
+        z1 = z1 ^ v1 & use_it
+        z0 = z0 ^ v0 & use_it
+        let carry = 0 -% (v0 & 1)
+        v0 = v0 >> 1 | v1 << 63
+        v1 = v1 >> 1 ^ carry & 0xe100000000000000
+    }
+    g.y1 = z1
+    g.y0 = z0
+}
+vow ghash_text(g: edit Ghash, text: String) {
+    for b in 0..(text.len() + 15) / 16 {
+        var half: List<U64> = [0, 0]
+        for i in 0..16 {
+            let at = b * 16 + i
+            let byte: U64 = if at < text.len() { text[at] as U64 } else { 0 }
+            half[i / 8] = half[i / 8] << 8 | byte
+        }
+        ghash_block(edit g, half[0], half[1])
+    }
+}
+vow gcm_tag(aes: Aes, nonce: String, extra: String, cipher: String) -> String {
+    var h: List<U32> = filled(4, 0)
+    aes_block(aes, edit h)
+    var g = Ghash { h1: (h[0] as U64) << 32 | (h[1] as U64), h0: (h[2] as U64) << 32 | (h[3] as U64), y1: 0, y0: 0 }
+    ghash_text(edit g, extra)
+    ghash_text(edit g, cipher)
+    ghash_block(edit g, (extra.len() as U64) * 8, (cipher.len() as U64) * 8)
+    var sum = ""
+    for i in 0..8 { sum.push((g.y1 >> (56 - i * 8) & 255) as U8) }
+    for i in 0..8 { sum.push((g.y0 >> (56 - i * 8) & 255) as U8) }
+    gcm_stream(aes, nonce, 1, sum)
+}
+
+record Locked { cipher: String, tag: String }
+
+/// Encrypts `text`. Never use the same key and nonce for two texts.
+/// `extra` is not encrypted, but it must be the same when decrypting.
+vow aes_gcm_lock(key: String, nonce: String, extra: String, text: String) -> Locked
+    expects key.len() == 32 && nonce.len() == 12 && text.len() < 68719476704
+{
+    let aes = new_aes(key)
+    let cipher = gcm_stream(aes, nonce, 2, text)
+    let tag = gcm_tag(aes, nonce, extra, cipher)
+    Locked { cipher: cipher, tag: tag }
+}
+/// The text, or `None` if the key is wrong or anything was changed.
+vow aes_gcm_unlock(key: String, nonce: String, extra: String, cipher: String, tag: String) -> Option<String>
+    expects key.len() == 32 && nonce.len() == 12
+{
+    let aes = new_aes(key)
+    if !same_bytes(gcm_tag(aes, nonce, extra, cipher), tag) { return None }
+    Some(gcm_stream(aes, nonce, 2, cipher))
+}
+
+// ---- base64url, without padding ----
+
+vow to_base64url(data: String) -> String {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    var out = ""
+    var held = 0
+    var bits = 0
+    for i in 0..data.len() {
+        held = (held << 8 | data[i] as Int) & 0xffff
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            out.push(letters[held >> bits & 63])
+        }
+    }
+    if bits > 0 { out.push(letters[held << (6 - bits) & 63]) }
+    out
+}
+/// `None` for anything that `to_base64url` would not have written.
+vow from_base64url(text: String) -> Option<String> {
+    var out = ""
+    var held = 0
+    var bits = 0
+    for i in 0..text.len() {
+        let c = text[i]
+        let value = if c >= 'A' && c <= 'Z' { (c - 'A') as Int } else if c >= 'a' && c <= 'z' { (c - 'a') as Int + 26 } else if c.is_digit() { (c - '0') as Int + 52 } else if c == '-' { 62 } else if c == '_' { 63 } else { return None }
+        held = (held << 6 | value) & 0xffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits & 255) as U8)
+        }
+    }
+    if text.len() % 4 == 1 || held & ((1 << bits) - 1) != 0 { return None }
+    Some(out)
+}

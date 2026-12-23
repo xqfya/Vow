@@ -1,0 +1,137 @@
+// Working with C: pointers, memory, text and shared libraries.
+// Use it with: import "../lib/ffi.vow"
+//
+// Making a pointer is safe; following one is not, because the compiler cannot
+// know whether what it points to is still there. That needs `unsafe { ... }`.
+
+// ---- pointers ----
+
+builtin vow null<T>() -> Ptr<T>
+builtin vow null_mut<T>() -> MutPtr<T>
+builtin vow is_null<T>(pointer: Ptr<T>) -> Bool
+builtin vow is_null<T>(pointer: MutPtr<T>) -> Bool
+/// Where a variable is. Only valid while the variable exists and is not moved.
+builtin vow pointer_to<T>(place: edit T) -> MutPtr<T>
+/// The first element. Only valid until the list grows, moves or goes away.
+builtin vow data<T>(list: List<T>) -> Ptr<T>
+builtin vow data_mut<T>(list: edit List<T>) -> MutPtr<T>
+/// `count` elements further on, which must be in the same block of memory.
+unsafe builtin vow offset<T>(pointer: Ptr<T>, count: Int) -> Ptr<T>
+unsafe builtin vow offset<T>(pointer: MutPtr<T>, count: Int) -> MutPtr<T>
+/// How C lays out what this points to; the pointer itself is not followed.
+builtin vow size_of<T>(pointer: Ptr<T>) -> Int
+builtin vow align_of<T>(pointer: Ptr<T>) -> Int
+
+/// A value whose bytes are all zero, as C code often starts with. That is fine
+/// for an `extern record`, number, pointer or `Array` of those, and wrong for
+/// anything that must never be empty, such as a `Box`.
+unsafe builtin vow zeroed<T>() -> T
+
+/// Copies elements into a list of their own.
+unsafe vow to_list<T>(pointer: Ptr<T>, count: Int) -> List<T> uses Foreign expects count >= 0 {
+    var out: List<T> = []
+    out.reserve(count)
+    unsafe { for i in 0..count { out.push((*pointer.offset(i)).clone()) } }
+    out
+}
+
+// ---- memory ----
+
+/// Zeroed memory for `count` elements, from C's `calloc`.
+builtin vow allocate<T>(count: Int) -> MutPtr<T> uses Foreign
+/// Gives memory back to C's `free`. Nothing may use it afterwards.
+unsafe builtin vow free<T>(pointer: MutPtr<T>) uses Foreign
+
+/// Zeroed memory that is given back by itself when the last copy of the handle
+/// goes, so it can neither leak nor be freed twice.
+builtin vow buffer<T>(count: Int) -> Handle<T> uses Foreign
+/// Ties `pointer` to the C function that gives it back. That function runs once,
+/// when the last copy of the handle goes.
+unsafe builtin vow own<T>(pointer: MutPtr<T>, close: extern vow(MutPtr<T>)) -> Handle<T> uses Foreign
+/// Only valid while a copy of the handle exists.
+builtin vow pointer<T>(handle: Handle<T>) -> MutPtr<T>
+/// How many copies of the handle there are.
+builtin vow owners<T>(handle: Handle<T>) -> Int
+
+// ---- text ----
+
+/// Text as C wants it, ended by a zero. Pass it on with `data`.
+vow c_text(text: String) -> List<U8> {
+    var out: List<U8> = []
+    out.reserve(text.len() + 1)
+    for i in 0..text.len() {
+        if text[i] == 0 { panic("text for C cannot contain a zero byte") }
+        out.push(text[i])
+    }
+    out.push(0)
+    out
+}
+/// Text as Windows functions ending in `W` want it: UTF-16, ended by a zero.
+vow wide_text(text: String) -> List<U16> {
+    var out: List<U16> = []
+    var i = 0
+    while i < text.len() {
+        let a = text[i] as Int
+        let more = if a < 0x80 { 0 } else if a >= 0xF0 { 3 } else if a >= 0xE0 { 2 } else { 1 }
+        var c = if more == 0 { a } else { a & (0x3F >> more as U64) }
+        for k in 1..more + 1 { c = c << 6 | (if i + k < text.len() { text[i + k] as Int & 0x3F } else { 0 }) }
+        if c == 0 { panic("text for C cannot contain a zero") }
+        if c > 0xFFFF {
+            out.push((0xD800 + ((c - 0x10000) >> 10 & 0x3FF)) as U16)
+            out.push((0xDC00 + (c & 0x3FF)) as U16)
+        } else { out.push(c as U16) }
+        i += more + 1
+    }
+    out.push(0)
+    out
+}
+/// Copies text that ends with a zero. Null gives "".
+unsafe vow text_from(pointer: Ptr<U8>) -> String uses Foreign {
+    var out = ""
+    if pointer.is_null() { return out }
+    unsafe {
+        var p = pointer
+        while *p != 0 {
+            out.push(*p)
+            p = p.offset(1)
+        }
+    }
+    out
+}
+
+// ---- shared libraries ----
+
+extern record Module
+
+/// A loaded library. It stays loaded while any copy of this, or any `Symbol`
+/// from it, still exists.
+record Library { name: String, module: Handle<Module> }
+
+/// Something found in a library. Call a function as `symbol.call(...)`.
+record Symbol<F> { call: F, library: Library }
+
+builtin vow library_open_raw(path: String, why: edit String) -> MutPtr<Module> uses Foreign
+builtin vow library_handle(module: MutPtr<Module>) -> Handle<Module> uses Foreign
+builtin vow library_find(module: MutPtr<Module>, name: String) -> Ptr<Unit> uses Foreign
+builtin vow as_function<F>(pointer: Ptr<Unit>) -> F
+
+/// Loads a .dll (or .so). A name without a folder is looked for beside the
+/// program and in Windows itself, not in the current folder.
+/// Loading runs the library's own start-up code, so only load what you trust.
+vow open_library(path: String) -> Result<Library, String> uses Foreign {
+    var why = ""
+    let module = library_open_raw(path, edit why)
+    if module.is_null() { return Err("cannot load {path}: {why}") }
+    Ok(Library { name: path.clone(), module: library_handle(module) })
+}
+/// Finds a function or variable. The type you ask for has to be the real one,
+/// which nothing can check, so this is unsafe:
+///     let add: Symbol<extern vow(I32, I32) -> I32> = unsafe { library.symbol("add")? }
+unsafe vow symbol<F>(library: Library, name: String) -> Result<Symbol<F>, String> uses Foreign {
+    let found = library_find(library.module.pointer(), name)
+    if found.is_null() { return Err("{library.name} has no `{name}`") }
+    Ok(Symbol { call: as_function(found), library: library.clone() })
+}
+/// Lets go of a library. True if that unloaded it; false if a copy or a
+/// `Symbol` still needs it, in which case it goes with the last of those.
+vow unload(library: take Library) -> Bool uses Foreign { library.module.owners() == 1 }

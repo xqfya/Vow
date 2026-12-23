@@ -1,0 +1,32 @@
+// Calling C, and being called by it.
+import "../lib/ffi.vow"
+
+/// A C function pointer, and C's own sort and text functions.
+extern vow qsort(base: MutPtr<Point>, count: U64, size: U64, compare: extern vow(Ptr<Point>, Ptr<Point>) -> I32)
+extern vow c_length(text: Ptr<U8>) -> U64 = "strlen"
+
+/// Laid out exactly as C would.
+extern record Point { x: I32, y: F32 }
+
+vow by_x(a: Ptr<Point>, b: Ptr<Point>) -> I32 uses Foreign {
+    unsafe { (*a).x - (*b).x }
+}
+
+vow main() uses Console, Foreign {
+    var points = [Point { x: 3, y: 0.5 }, Point { x: 1, y: 1.5 }, Point { x: 2, y: 2.5 }]
+    let size = size_of(points.data())
+    let count = points.len() as U64
+    let start = data_mut(edit points)
+    unsafe { qsort(start, count, size as U64, by_x) }
+    print("{points}")
+
+    let text = c_text("héllo")
+    unsafe { print("{c_length(text.data())} bytes") }
+
+    // Loading a library can fail, and says why. When it works, the library
+    // stays loaded for as long as anything found in it is still in use.
+    when open_library("no-such-library") {
+        Ok(_) => print("loaded")
+        Err(_) => print("not found")
+    }
+}

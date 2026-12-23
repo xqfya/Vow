@@ -7,7 +7,8 @@ annotations. Functions promise what they do, and the compiler holds them to it.
 
 The compiler is written in Vow, in `compiler/`, and compiles itself. A second
 one in `src/`, written in Rust with no dependencies, exists to build the first
-from nothing. Both generate C, which GCC or Clang optimises.
+from nothing. Both generate C, which GCC or Clang optimises. The one in Vow can
+also generate LLVM IR.
 
 ```
 vow greet(name: String) uses Console {
@@ -44,6 +45,29 @@ target/release/vow build compiler/main.vow -o vow.exe        # the Vow one
 | `expects`, `promises` | what must be true before and after a call |
 | `pact`, `keeps` | functions a type must have, and a type having them |
 
+## Encrypted programs
+
+```
+vow --encrypt build game.vow -o game.exe
+```
+
+This asks for a password and builds one file that holds the program encrypted.
+Running it asks for the password, then runs the program as usual, with its
+arguments, input and exit code. A wrong password or a changed file stops it. Set
+`VAULT64_PASSWORD` to skip the question, for example in a script.
+
+- Nobody can recover a lost password. Keep the source.
+- While it runs, the program is an ordinary file in the temporary folder, removed
+  when it ends. So this keeps out people without the password, but someone who has
+  it can copy the program. A crash or power cut can leave the file behind.
+- The strength is that of the password. The file can be guessed at offline, and
+  scrypt only makes each guess slow and use 128 MB.
+- Antivirus programs can be suspicious of programs that unpack another one.
+
+The encryption is `lib/vault64.vow`, a port of the Rust tool vault64: 8 to 16
+homemade layers in random order, for fun, inside AES-256-GCM, which does the
+protecting. `tools/vault64.vow` encrypts text and swaps messages with the original.
+
 ## Editor and Windows
 
 ```
@@ -73,7 +97,8 @@ repacks the extension.
 | No forgotten case | `when` must be exhaustive |
 | Stated assumptions | `expects` and `promises`, checked at run time |
 
-`extern vow` calls C, so code marked `uses Foreign` is only as safe as that C.
+Everything outside `unsafe { ... }` keeps these promises, as long as the unsafe
+code and the C it calls do what they say.
 
 ## Memory in one minute
 
@@ -147,12 +172,87 @@ nothing to race on. `break`, `return` and `?` cannot leave one. All of this need
 `uses Thread`. `VOW_THREADS` sets how many threads loops use. See
 `examples/threads.vow`.
 
+## Calling C
+
+```
+import "lib/ffi.vow"
+
+extern "user32" vow beep(kind: U32) -> I32 = "MessageBeep"   // a library, and C's name
+extern vow printf(format: Ptr<U8>, ...) -> I32               // any number of arguments
+extern record Point { x: I32, y: F32 }                       // laid out as C would
+extern record File                                           // only C knows what is inside
+
+unsafe { beep(0) }                                           // needs `uses Foreign`
+```
+
+| Type | Means |
+|---|---|
+| `Ptr<T>`, `MutPtr<T>` | a C pointer that may read, or also write; may be null |
+| `extern vow(A, B) -> R` | a C function pointer; a Vow function with a name can be one |
+| `Handle<T>` | a pointer that closes itself when its last copy goes |
+| `Array<T, 8>` | eight values in place, as in a C structure |
+| `F32` | a single-precision number |
+
+Making and comparing pointers is safe. These need `unsafe`: following a pointer,
+moving it with `offset`, converting it to another type, and calling C. What can
+be checked still is: a null pointer, a badly aligned conversion or an index
+outside an `Array` stops the program, and C can only be given types it has.
+
+A plain pointer does not keep anything alive, so in `unsafe` code it is up to you
+that what it points to still exists. Where possible, use a `Handle`, which cannot
+be used after it is closed or closed twice:
+
+```
+let file = unsafe { own(open_it(), close_it) }   // runs `close_it` once, at the end
+let memory: Handle<F32> = buffer(1024)           // zeroed, given back by itself
+```
+
+Shared libraries load while the program runs:
+
+```
+let lib = open_library("sqlite3.dll")?           // an error says why it failed
+let version: Symbol<extern vow() -> I32> =
+    unsafe { lib.symbol("sqlite3_libversion_number")? }
+print("{unsafe { (version.call)() }}")
+```
+
+A library stays loaded while anything found in it is in use. `unload` lets go of
+it early, and says whether it was the last user. The type of a symbol is
+your word: nothing can check it. A name without a folder is looked for beside
+the program and in Windows itself, never in the current folder.
+`examples/native.vow` shows calls in both directions.
+
+## LLVM
+
+```
+vow --llvm build game.vow                                     # instead of C
+vow --llvm --cpu native --fast-math run examples/neural.vow   # as fast as it gets
+vow emit-llvm game.vow                                        # shows the IR
+```
+
+This writes LLVM IR straight from the checked program (`compiler/llvm.vow`), and
+gives it to LLVM's `opt` and `llc`. Get those with `rustup component add
+llvm-tools`, or set `VOW_LLVM` to their folder. GCC or Clang is still needed, for
+the runtime and for linking.
+
+- `--cpu native` uses all this processor has, such as AVX2, so the program may not
+  start on an older one. The default runs on any 64-bit PC.
+- `--fast-math` lets sums of floats be reordered. Results can differ in the last
+  digits, and that is what allows a dot product to be vectorised.
+- `--target` writes for another system: `x86_64-unknown-linux-gnu` or
+  `aarch64-unknown-linux-gnu`. Set `VOW_CC` to its C compiler. LLVM accepts the
+  code for these, but no such program has been run yet.
+- C records can only be passed by value on Windows; use a pointer elsewhere.
+- Only the compiler in Vow has this. The Rust one just has to build that one.
+
 ## Libraries
 
 Programs import these from `lib/` when they need them. `system.vow` (HTTPS,
 folders, secrets, starting programs) and `window.vow` (one window, drawn by the
-program) work on Windows only. `json.vow`, `zip.vow` and `sha1.vow` are plain Vow
-and work anywhere. `python tests/selfhost.py` proves that the two compilers agree
+program) work on Windows only. `json.vow`, `zip.vow`, `sha1.vow`, `crypto.vow` (SHA-256,
+scrypt, SHAKE256, AES-256-GCM), `unicode.vow` (NFC) and `vault64.vow` are plain
+Vow. `ffi.vow` is for working with C. `secret.vow` has random bytes and hidden input. The crypto passes the published
+test vectors, but has not been audited and is not hardened against timing attacks. `python tests/selfhost.py` proves that the two compilers agree
 and that Vow rebuilds itself.
 
 A big example is Vow Launcher, a Minecraft launcher.
@@ -167,9 +267,13 @@ A big example is Vow Launcher, a Minecraft launcher.
 - A closure that is kept cannot change what it owns, and cannot be cloned.
 - Contracts are checked when running, not proven.
 - `import` puts everything in one namespace.
-- `extern vow` handles numbers and booleans only; there are no raw pointers.
+- C unions, bit fields and packed records have no equivalent yet, and closures
+  cannot be passed to C.
+- No GPU code, and no vector types: loops are vectorised by the C compiler or LLVM.
+- No debugger information with `--llvm`.
 - Freeing a very long linked list recurses, and can overflow the stack.
-- Safety checks stop the C compiler vectorising some loops (see `matmul`).
+- Safety checks stop some loops being vectorised. Pointers in `unsafe` code avoid
+  them (see `bench/tensor.vow`).
 - Threads can still deadlock, for example by waiting on a channel nobody closes.
 - A parallel loop runs on a limited number of threads, so its rounds must not
   wait for each other. Use `spawn` for that.
@@ -178,13 +282,26 @@ A big example is Vow Launcher, a Minecraft launcher.
 
 ## Licence
 
-MIT (see `LICENSE`).
+MIT (see `LICENSE`). `lib/nfc.txt` is Unicode data, under `lib/nfc.LICENSE`.
 
 ## Speed
 
 `python bench/run.py` compares equivalent programs. `python bench/run.py 1` is a
 quick pass. `Rust+ovf` has overflow checks on, as Vow always does. C uses `-O2`,
 the same as Vow.
+
+`python bench/llvm.py ./vow.exe` compares both backends with C. In seconds, on an
+Intel Core i5-12400F:
+
+| | Vow, C | Vow, LLVM | Vow, LLVM tuned | C `-O2` | C tuned |
+|---|---|---|---|---|---|
+| `tensor` | 0.689 | 0.308 | 0.099 | 0.318 | 0.105 |
+| `matmul` | 0.663 | 0.301 | 0.187 | 0.306 | 0.164 |
+| `nbody` | 0.323 | 0.297 | 0.230 | 0.334 | 0.260 |
+| `sieve` | 0.636 | 0.657 | 0.638 | 0.578 | 0.567 |
+| `trees` | 0.488 | 0.449 | 0.459 | 0.422 | 0.427 |
+Tuned is `--cpu native --fast-math` for Vow, and `-O3 -march=native -ffast-math`
+for C. `tensor` uses pointers, the others are ordinary safe code.
 
 `python bench/parallel.py` measures parallel loops against C with OpenMP.
 
@@ -196,12 +313,18 @@ a clear message. `VOW_BLESS=1` rewrites the expected output, so review the diff.
 
 `python tests/selfhost.py` proves the two compilers agree byte for byte on every
 program here, and that the Vow one rebuilds itself unchanged. Run it after any
-change to a compiler, and make the change in both.
+change to a compiler, and make the change in both. It also runs everything through
+LLVM, if that is installed. To do just that: `VOW_EXE=./vow.exe VOW_FLAGS=--llvm
+cargo test --release`.
 
 ## How it is built
 
 `lexer` -> `parser` -> `check` (types, effects, generics) -> `borrow`
-(ownership) -> `codegen` (C). Both compilers have the same passes under the same
+(ownership) -> `codegen` (C) or `llvm` (LLVM IR). Both compilers have the same passes under the same
 names. They share the library, `lib/prelude.vow` (mostly in Vow), the C bodies of
 builtins, `lib/builtins.txt`, and the C runtime, `src/runtime.h`. Programs that use
-the network, other processes or a window also get `src/system.h`.
+the network, other processes or a window also get `src/system.h`, and programs that
+use `lib/secret.vow` get `src/secret.h`; `src/native.h` loads libraries. With
+`--llvm`, the runtime and the less common builtins are still that C, reached through
+`src/llvm.h`. `--encrypt` also builds `lib/locked.vow`,
+which is part of the compiler and becomes the start of the encrypted program.

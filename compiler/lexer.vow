@@ -31,7 +31,7 @@ choice Tok {
 record Token { tok: Tok, span: Span, nl: Bool }
 
 // `>>` is deliberately absent so that `List<List<Int>>` parses; see the parser.
-const PUNCT: String = "+% -% *% .. -> => == != <= >= && || << += -= *= /= %= + - * / % = < > ! ~ & | ^ ( ) [ ] \{ \} , : ; . ?"
+const PUNCT: String = "+% -% *% ... .. -> => == != <= >= && || << += -= *= /= %= + - * / % = < > ! ~ & | ^ ( ) [ ] \{ \} , : ; . ?"
 
 vow at0(s: String, i: Int) -> U8 { if i < s.len() { s[i] } else { 0 } }
 

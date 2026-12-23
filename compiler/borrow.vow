@@ -77,7 +77,7 @@ vow path_of(e: TExpr) -> Option<Path> {
             Some(q)
         }
         TIndex(x, _) => path_of(*x)
-        TDeref(x) => path_of(*x)
+        TDeref(x) => if is_raw((*x).ty.name) { None } else { path_of(*x) }
         _ => None
     }
 }
@@ -95,7 +95,7 @@ vow bprepare(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: T
     when e.kind {
         TLocal(_) => Ok(unit())
         TField(x, _) => bprepare(p, edit c, ls, edit b, *x)
-        TDeref(x) => bprepare(p, edit c, ls, edit b, *x)
+        TDeref(x) => if is_raw((*x).ty.name) { bvalue(p, edit c, ls, edit b, *x) } else { bprepare(p, edit c, ls, edit b, *x) }
         TIndex(x, i) => {
             bprepare(p, edit c, ls, edit b, *x)?
             bvalue(p, edit c, ls, edit b, *i)
@@ -106,12 +106,27 @@ vow bprepare(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: T
 
 /// Phase 2: actually touch the place.
 vow access(ls: List<Local>, b: edit Borrow_, e: TExpr, write: Bool, whole: Bool) -> Result<Unit, Diag> {
+    if write { read_only(e, e.span)? }
     touch(ls, edit b, e, write, whole)?
     when path_of(e) {
         Some(q) => { if write { return can_write(ls[q.root], e.span) } }
         None => {}
     }
     Ok(unit())
+}
+/// Rejects changing something reached through a `Ptr`.
+vow read_only(e: TExpr, span: Span) -> Result<Unit, Diag> {
+    when e.kind {
+        TDeref(x) => {
+            if (*x).ty.is("Ptr") {
+                return err_help(span, "a `{show((*x).ty)}` is only for reading", "changing what it points to needs a `MutPtr`")
+            }
+            if is_raw((*x).ty.name) { Ok(unit()) } else { read_only(*x, span) }
+        }
+        TField(x, _) => read_only(*x, span)
+        TIndex(x, _) => read_only(*x, span)
+        _ => Ok(unit())
+    }
 }
 /// Checks that a place is intact and not in conflicting use.
 vow touch(ls: List<Local>, b: edit Borrow_, e: TExpr, write: Bool, whole: Bool) -> Result<Unit, Diag> {
@@ -388,6 +403,11 @@ vow brvalue(p: Program, c: edit Checker, ls: List<Local>, b: edit Borrow_, e: TE
         }
         TMake(_, fs) => {
             for f in fs { bvalue(p, edit c, ls, edit b, f.value)? }
+            Ok(unit())
+        }
+        TCallPtr(f, xs) => {
+            bvalue(p, edit c, ls, edit b, *f)?
+            for x in xs { bvalue(p, edit c, ls, edit b, x)? }
             Ok(unit())
         }
         TList(xs) => {

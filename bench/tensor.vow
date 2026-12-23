@@ -1,0 +1,37 @@
+// The two loops most machine-learning code spends its time in: adding a scaled
+// row, and a dot product. The kernels use pointers, so nothing is checked.
+import "../lib/ffi.vow"
+
+/// Adds `k * x` to `y`, for `n` numbers.
+unsafe vow add_scaled(y: MutPtr<F32>, x: Ptr<F32>, k: F32, n: Int) uses Foreign {
+    unsafe { for i in 0..n { *y.offset(i) += k * *x.offset(i) } }
+}
+unsafe vow dot(x: Ptr<F32>, y: Ptr<F32>, n: Int) -> F32 uses Foreign {
+    var sum: F32 = 0.0
+    unsafe { for i in 0..n { sum += *x.offset(i) * *y.offset(i) } }
+    sum
+}
+vow make(n: Int, k: Int) -> List<F32> {
+    var m: List<F32> = []
+    for i in 0..n * n { m.push((i * k % 17) as F32) }
+    m
+}
+vow main() uses Console, Foreign {
+    let n = 768
+    let a = make(n, 7)
+    let b = make(n, 5)
+    var c: List<F32> = filled(n * n, 0.0)
+    let from = b.data()
+    let to = data_mut(edit c)
+    var total: F32 = 0.0
+    unsafe {
+        for i in 0..n { for k in 0..n {
+            add_scaled(to.offset(i * n), from.offset(k * n), a[i * n + k], n)
+        } }
+        let left = a.data()
+        for i in 0..n { for k in 0..n {
+            total = total * 0.5 + dot(left.offset(i * n), from.offset(k * n), n)
+        } }
+    }
+    print("{c[n * 9 + 5] as Int} {total as Int}")
+}

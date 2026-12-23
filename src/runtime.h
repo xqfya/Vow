@@ -14,6 +14,7 @@
 #define ZERO(x) memset(&(x), 0, sizeof(x))
 
 typedef uint8_t Unit;
+typedef void *Raw;
 typedef struct { uint8_t *ptr; int64_t len, cap; } Str; /* cap 0: static data */
 
 static int vow_argc;
@@ -140,6 +141,19 @@ static void show_u(Str *o, uint64_t u) {
     do { b[--i] = '0' + u % 10; u /= 10; } while (u);
     str_put(o, b + i, 24 - i);
 }
+static void show_p(Str *o, const void *p) {
+    char b[24];
+    snprintf(b, sizeof b, "0x%" PRIxPTR, (uintptr_t)p);
+    str_put(o, p ? b : "null", p ? strlen(b) : 4);
+}
+static void show_f32(Str *o, float v) {
+    char b[40];
+    if (isnan(v)) { str_put(o, "nan", 3); return; }
+    if (isinf(v)) { str_put(o, v < 0 ? "-inf" : "inf", v < 0 ? 4 : 3); return; }
+    for (int p = 6; p <= 9; p++) { snprintf(b, sizeof b, "%.*g", p, v); if (strtof(b, 0) == v) break; }
+    if (!strpbrk(b, ".e")) strcat(b, ".0");
+    str_put(o, b, strlen(b));
+}
 static void show_f(Str *o, double v) {
     char b[40];
     if (isnan(v)) { str_put(o, "nan", 3); return; }
@@ -180,6 +194,35 @@ INTS(OPS)
 #define CAST(T, v, loc) ({ T r_; if (UNLIKELY(__builtin_add_overflow((v), 0, &r_))) vow_overflow(loc); r_; })
 #define FCAST(T, v, lo, hi, loc) ({ double d_ = (v); if (UNLIKELY(!(d_ > (lo) - 1.0 && d_ >= (lo) && d_ < (hi)))) vow_overflow(loc); (T)d_; })
 #define BOUNDS(i, n, loc) do { if (UNLIKELY((uint64_t)(i) >= (uint64_t)(n))) vow_oob(loc, i, n); } while (0)
+
+/* ---- C pointers ---- */
+#define VOW_TEXT_(x) #x
+#define VOW_TEXT(x) VOW_TEXT_(x)
+#define VOW_SYMBOL VOW_TEXT(__USER_LABEL_PREFIX__)
+#define NOT_NULL(p, loc) do { if (UNLIKELY(!(p))) vow_panic(loc, "this pointer is null"); } while (0)
+static inline void *vow_aligned(void *p, size_t to, const char *loc) {
+    if (UNLIKELY((uintptr_t)p % to)) vow_panic(loc, "this address is not aligned for the type it is converted to");
+    return p;
+}
+static void *native_memory(int64_t n, size_t each) {
+    if (n < 0) vow_panic("allocate", "a negative size");
+    void *p = calloc(n ? n : 1, each);
+    if (!p) vow_panic("allocate", "out of memory");
+    return p;
+}
+/* What a Handle points to. */
+typedef struct { _Atomic int64_t refs; void *ptr; void (*close)(void *); } Shared;
+static Shared *shared_new(void *p, void *close) {
+    if (!p || !close) vow_panic("own", "this pointer is null");
+    Shared *s = vow_alloc(sizeof *s);
+    s->refs = 1; s->ptr = p; s->close = (void (*)(void *))close;
+    return s;
+}
+static void shared_drop(Shared *s) {
+    if (!s || atomic_fetch_sub(&s->refs, 1) != 1) return;
+    s->close(s->ptr);
+    vow_free(s);
+}
 
 /* ---- operating system ---- */
 #ifdef _WIN32
@@ -239,6 +282,34 @@ static pthread_mutex_t vow_env = PTHREAD_MUTEX_INITIALIZER;
 #include <process.h>
 #define VOW_WINDOWS true
 __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned);
+__declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned, unsigned long, const wchar_t *, int, char *, int, const char *, int *);
+int __cdecl __wgetmainargs(int *, wchar_t ***, wchar_t ***, int, void *);
+extern int _dowildcard;
+/* Vow text is UTF-8 and Windows wants UTF-16; its 8-bit functions lose letters. */
+static wchar_t *win_wide(const Str *s) {
+    int n = s->len ? MultiByteToWideChar(65001, 0, (char *)s->ptr, (int)s->len, 0, 0) : 0;
+    wchar_t *w = malloc((n + 1) * sizeof *w);
+    if (!w) vow_panic("allocator", "out of memory");
+    if (n) MultiByteToWideChar(65001, 0, (char *)s->ptr, (int)s->len, w, n);
+    w[n] = 0;
+    return w;
+}
+static void win_put(Str *o, const wchar_t *w) {
+    int n = WideCharToMultiByte(65001, 0, w, -1, 0, 0, 0, 0);
+    if (n < 2) return;
+    str_reserve(o, n);
+    WideCharToMultiByte(65001, 0, w, -1, (char *)o->ptr + o->len, n, 0, 0);
+    o->len += n - 1;
+}
+static bool vow_get_env(const Str *k, Str *out) {
+    wchar_t *w = win_wide(k);
+    pthread_mutex_lock(&vow_env);
+    wchar_t *v = _wgetenv(w);
+    if (v) win_put(out, v);
+    pthread_mutex_unlock(&vow_env);
+    free(w);
+    return v != NULL;
+}
 static char *win_quote(const Str *s) {
     char *o = malloc(s->len * 2 + 3), *p = o;
     if (!o) vow_panic("allocator", "out of memory");
@@ -257,15 +328,15 @@ static char *win_quote(const Str *s) {
 static int64_t vow_run(const Str *a, int64_t n) {
     if (!n) return -1;
     fflush(stdout);
-    char *prog = c_text(a), **v = calloc(n + 1, sizeof *v);
+    wchar_t *prog = win_wide(a), **v = calloc(n + 1, sizeof *v);
     if (!v) vow_panic("allocator", "out of memory");
-    for (int64_t i = 0; i < n; i++) v[i] = win_quote(a + i);
-    int64_t r = _spawnvp(_P_WAIT, prog, (const char *const *)v);
+    for (int64_t i = 0; i < n; i++) { char *q = win_quote(a + i); v[i] = win_wide(&(Str){ .ptr = (uint8_t *)q, .len = strlen(q) }); free(q); }
+    int64_t r = _wspawnvp(_P_WAIT, prog, (const wchar_t *const *)v);
     for (int64_t i = 0; i < n; i++) free(v[i]);
     free(v); free(prog);
     return r;
 }
-static void vow_set_env(const Str *k, const Str *v) { char *a = c_text(k), *b = c_text(v); pthread_mutex_lock(&vow_env); _putenv_s(a, b); pthread_mutex_unlock(&vow_env); free(a); free(b); }
+static void vow_set_env(const Str *k, const Str *v) { wchar_t *a = win_wide(k), *b = win_wide(v); pthread_mutex_lock(&vow_env); _wputenv_s(a, b); pthread_mutex_unlock(&vow_env); free(a); free(b); }
 #else
 #include <spawn.h>
 #include <sys/wait.h>
@@ -287,6 +358,7 @@ static int64_t vow_run(const Str *a, int64_t n) {
     free(v);
     return r;
 }
+static bool vow_get_env(const Str *k, Str *out) { char *c = c_text(k); pthread_mutex_lock(&vow_env); char *v = getenv(c); if (v) str_put(out, v, strlen(v)); pthread_mutex_unlock(&vow_env); free(c); return v != NULL; }
 static void vow_set_env(const Str *k, const Str *v) { char *a = c_text(k), *b = c_text(v); pthread_mutex_lock(&vow_env); setenv(a, b, 1); pthread_mutex_unlock(&vow_env); free(a); free(b); }
 #endif
 /* A function value: its C code, what it captured, and how to free that. */
@@ -427,5 +499,18 @@ static void vow_init(int argc, char **argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     SetConsoleOutputCP(65001);
+    wchar_t **w, **e;
+    struct { int mode; } start = {0};
+    __wgetmainargs(&argc, &w, &e, _dowildcard, &start);
+    vow_argc = argc;
+    vow_argv = calloc(argc + 1, sizeof *vow_argv);
+    if (!vow_argv) vow_panic("allocator", "out of memory");
+    for (int i = 0; i < argc; i++) {
+        int n = WideCharToMultiByte(65001, 0, w[i], -1, 0, 0, 0, 0);
+        vow_argv[i] = malloc(n + 1);
+        if (!vow_argv[i]) vow_panic("allocator", "out of memory");
+        vow_argv[i][0] = 0;
+        WideCharToMultiByte(65001, 0, w[i], -1, vow_argv[i], n, 0, 0);
+    }
 #endif
 }

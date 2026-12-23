@@ -4,7 +4,7 @@
 import "ast.vow"
 
 const EFFECTS: String = "Console, File, Clock, Env, Process, Thread, Network, Window, Foreign"
-const RESERVED: String = " vow record choice let var if else while for in when return break continue true false edit take uses expects promises import const extern pact keeps builtin as spawn parallel "
+const RESERVED: String = " vow record choice let var if else while for in when return break continue true false edit take uses expects promises import const extern pact keeps builtin as spawn parallel unsafe "
 
 record Parser {
     toks: List<Token>
@@ -92,8 +92,15 @@ vow type_expr(p: edit Parser) -> Result<TypeExpr, Diag> {
         p.expect(")")?
         return Ok(t)
     }
+    if p.kw("extern") {
+        if !p.kw("vow") {
+            return err_help(p.span(), "expected `vow`, found {p.describe()}", "a C function pointer is written like this: extern vow(I32) -> I32")
+        }
+        return p.c_fn_type(s)
+    }
     if p.kw("vow") { return p.fn_type(s) }
     let name = p.ident("a type")?
+    if name == "Array" && p.is("<") { return p.array_type(s) }
     var args: List<TypeExpr> = []
     if p.eat("<") {
         let c = p.enter(true, false)
@@ -106,6 +113,35 @@ vow type_expr(p: edit Parser) -> Result<TypeExpr, Diag> {
         p.restore(c)
     }
     Ok(TypeExpr { name: name, args: args, span: s.to(p.prev()) })
+}
+/// The rest of a C function pointer type, after `extern vow`.
+vow c_fn_type(p: edit Parser, s: Span) -> Result<TypeExpr, Diag> {
+    p.expect("(")?
+    var args: List<TypeExpr> = []
+    let c = p.enter(true, false)
+    var go = !p.is(")")
+    while go {
+        args.push(p.type_expr()?)
+        go = p.more(")")
+    }
+    p.expect(")")?
+    p.restore(c)
+    let end = s.to(p.prev())
+    args.push(if p.eat("->") { p.type_expr()? } else { TypeExpr { name: "Unit", args: [], span: end } })
+    Ok(TypeExpr { name: "extern:", args: args, span: s.to(p.prev()) })
+}
+vow array_type(p: edit Parser, s: Span) -> Result<TypeExpr, Diag> {
+    let c = p.enter(true, false)
+    p.bump()
+    let t = p.type_expr()?
+    p.expect(",")?
+    let at = p.span()
+    let n = when p.toks[p.pos].tok { KInt(n) => n, _ => return err(at, "expected the length of the array") }
+    p.bump()
+    if n < 1 || n > 1073741824 { return err(at, "an array holds at least one element, and at most 1073741824") }
+    p.expect(">")?
+    p.restore(c)
+    Ok(TypeExpr { name: "Array#{n}", args: [t], span: s.to(p.prev()) })
 }
 /// The rest of a function type, after `vow`.
 vow fn_type(p: edit Parser, s: Span) -> Result<TypeExpr, Diag> {
@@ -219,15 +255,26 @@ vow item(p: edit Parser) -> Result<Item, Diag> {
     }
     let named = when p.toks[p.pos].tok { KIdent(w) => is_upper(w), _ => false }
     if named { return p.keep_item(s) }
+    let danger = p.kw("unsafe")
     let kind = if p.kw("builtin") { Builtin } else if p.kw("extern") { Extern } else { Normal }
-    if p.kw("vow") { return Ok(IFn(p.func(kind)?)) }
-    if kind != Normal { return err(p.span(), "expected `vow`") }
+    var link = ""
+    if kind == Extern {
+        link = p.library_name()?
+        if link == "" && !danger && p.is_kw("record") { return p.c_record(s) }
+    }
+    if p.kw("vow") {
+        var f = p.func(kind)?
+        f.danger = f.danger || danger
+        f.link = link
+        return Ok(IFn(f))
+    }
+    if kind != Normal || danger { return err(p.span(), "expected `vow`, found {p.describe()}") }
     if p.kw("record") {
         let name = p.type_name()?
         let generics = p.generics()?
         p.expect("\{")?
         let variants = [VariantDecl { name: name.clone(), fields: p.fields()? }]
-        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: false, variants: variants, span: s }))
+        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: false, layout: LVow, variants: variants, span: s }))
     }
     if p.kw("choice") {
         let name = p.type_name()?
@@ -252,7 +299,7 @@ vow item(p: edit Parser) -> Result<Item, Diag> {
                 return err(p.span(), "expected `,` or a new line between variants")
             }
         }
-        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: true, variants: variants, span: s }))
+        return Ok(IAdt(AdtDecl { name: name, generics: generics, is_enum: true, layout: LVow, variants: variants, span: s }))
     }
     if p.kw("const") {
         let name = p.ident("a constant name")?
@@ -270,6 +317,50 @@ vow item(p: edit Parser) -> Result<Item, Diag> {
         }
     }
     err_help(s, "expected a declaration, found {p.describe()}", "a file contains `vow`, `record`, `choice`, `pact`, `const` and `import` items")
+}
+/// The library in `extern "name" vow`, or "".
+vow library_name(p: edit Parser) -> Result<String, Diag> {
+    let span = p.span()
+    let lit = when p.toks[p.pos].tok { KStr(parts) => lit_only(parts), _ => return Ok("") }
+    p.bump()
+    let n = when take lit { Some(n) => n, None => return err(span, "expected the name of a library") }
+    var good = n != "" && n[0] != '-'
+    for i in 0..n.len() {
+        let c = n[i]
+        let plain = c >= 0x80 || (c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z') || c == ' ' || c == '_' || c == '-' || c == '+' || c == '.' || c == '/'
+        good = good && plain
+    }
+    if !good { return err(span, "this is not a library name or a file path") }
+    Ok(n)
+}
+vow c_record(p: edit Parser, s: Span) -> Result<Item, Diag> {
+    p.bump()
+    let name = p.type_name()?
+    let open_ = p.eat("\{")
+    let fields = if open_ { p.fields()? } else { [] }
+    if open_ && fields.len() == 0 {
+        return err_help(s, "a C structure needs at least one field", "leave out the braces if C keeps its fields to itself")
+    }
+    let variants = [VariantDecl { name: name.clone(), fields: fields }]
+    Ok(IAdt(AdtDecl { name: name, generics: [], is_enum: false, layout: if open_ { LC } else { LOpaque }, variants: variants, span: s }))
+}
+/// The name in `extern vow f() = "name"`.
+vow symbol_name(p: edit Parser) -> Result<String, Diag> {
+    if !p.eat("=") { return Ok("") }
+    let at = p.span()
+    let lit = when p.toks[p.pos].tok {
+        KStr(parts) => lit_only(parts)
+        _ => return err_help(at, "expected the name of the C function", "for example: extern vow message_box(...) -> I32 = \"MessageBoxW\"")
+    }
+    p.bump()
+    let n = lit.unwrap_or("")
+    var good = n != ""
+    for i in 0..n.len() {
+        let c = n[i]
+        good = good && ((c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z') || c == '_' || c == '$' || c == '.' || c == '@' || c == '?')
+    }
+    if !good { return err(at, "this is not the name of a C function") }
+    Ok(n)
 }
 vow lit_only(parts: List<StrTok>) -> Option<String> {
     if parts.len() != 1 { return None }
@@ -302,9 +393,16 @@ vow func(p: edit Parser, given: FnKind) -> Result<FnDecl, Diag> {
     p.expect("(")?
     let c = p.enter(true, false)
     var params: List<Param> = []
+    var variadic = false
     var go = !p.is(")")
     while go {
         let ps = p.span()
+        if variadic { return err(ps, "nothing can follow `...`") }
+        if given == Extern && p.eat("...") {
+            variadic = true
+            go = p.more(")")
+            continue
+        }
         let pn = p.ident("a parameter name")?
         p.expect(":")?
         let m = p.mode()
@@ -338,12 +436,17 @@ vow func(p: edit Parser, given: FnKind) -> Result<FnDecl, Diag> {
     if kind == Required && requires_.len() + ensures_.len() > 0 {
         return err(s, "only functions with a body can have `expects` and `promises`")
     }
-    if kind == Extern { effects.push("Foreign") }
+    var symbol = ""
+    if kind == Extern {
+        effects.push("Foreign")
+        symbol = p.symbol_name()?
+    }
     var body: Option<Block> = None
     if kind == Normal { body = Some(p.block()?) }
     Ok(FnDecl {
         name: name, generics: generics, bounds: bounds, self_ty: None, params: params, ret: ret, effects: effects,
-        requires_: requires_, ensures_: ensures_, body: body, kind: kind, span: s
+        requires_: requires_, ensures_: ensures_, body: body, kind: kind,
+        danger: kind == Extern, link: "", symbol: symbol, variadic: variadic, span: s
     })
 }
 /// An expression followed by a block, so `Name \{` is not a struct literal.
@@ -720,6 +823,8 @@ vow word(p: edit Parser, w: String, s: Span) -> Result<Expr, Diag> {
         let m = p.mode()
         let e = p.condition()?
         EMatch(m, box(e), p.match_arms()?)
+    } else if p.kw("unsafe") {
+        EUnsafe(p.block()?)
     } else if p.kw("return") {
         if p.nl() || p.is("\}") || p.is(";") || p.is(",") { EReturn(None) } else { EReturn(Some(box(p.expr()?))) }
     } else if p.kw("spawn") {
