@@ -1,0 +1,43 @@
+# Builds Vow and runs every test on Windows, Linux and Mac.
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup default stable
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y gdb; fi
+          if [ "$RUNNER_OS" = Windows ]; then echo 'C:\mingw64\bin' >> "$GITHUB_PATH"; fi
+      - name: Both compilers agree, and Vow rebuilds itself
+        run: |
+          cargo build --release
+          python3 tests/selfhost.py -o vow
+        if: runner.os != 'Windows'
+      - name: Both compilers agree, and Vow rebuilds itself (Windows)
+        run: |
+          cargo build --release
+          python tests/selfhost.py -o vow.exe
+        if: runner.os == 'Windows'
+      - name: Editor help, packages and debugging
+        run: python3 tests/tools.py && python3 tests/docs.py
+        if: runner.os != 'Windows'
+      - name: Editor help, packages and debugging (Windows)
+        run: python tests/tools.py && python tests/docs.py
+        if: runner.os == 'Windows'

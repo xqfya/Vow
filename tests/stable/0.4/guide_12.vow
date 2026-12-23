@@ -1,0 +1,15 @@
+vow main() uses Console {
+    let prices = [250, 1200, 80, 3000]
+    let cheap = prices.filter(|p| p < 1000)
+    let doubled = cheap.map(|p| p * 2)
+    print("{cheap} {doubled}")
+    print("{prices.fold(0, |sum, p| sum + p)}")
+
+    var names = ["Charlie", "Al", "Beth"]
+    names.sort_by(|a, b| a.len() < b.len())
+    print("{names} {names.any(|n| n == "Al")}")
+
+    var seen = 0
+    prices.each(edit |p| if p > 500 { seen += 1 })
+    print("{seen}")
+}

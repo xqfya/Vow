@@ -1,0 +1,26 @@
+choice Shape {
+    Circle(Float)
+    Box_(Float, Float)
+    Dot
+}
+
+vow area(shape: Shape) -> Float {
+    when shape {
+        Circle(r) => 3.14 * r * r
+        Box_(w, h) => w * h
+        Dot => 0.0
+    }
+}
+
+vow main() uses Console {
+    for shape in [Circle(1.0), Box_(2.0, 3.0), Dot] {
+        print("{shape}: {area(shape)}")
+    }
+    for n in 0..4 {
+        print(when n {
+            0 => "none"
+            1 => "one"
+            _ => "many"
+        })
+    }
+}

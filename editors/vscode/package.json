@@ -1,14 +1,15 @@
 {
   "name": "vow-language",
   "displayName": "Vow",
-  "description": "Vow language support: highlighting, snippets, errors as you save, and a Run button.",
-  "version": "0.3.0",
+  "description": "Vow language support: completion, errors as you type, go to definition, debugging, and a Run button.",
+  "version": "0.4.0",
   "publisher": "vow",
   "private": true,
   "license": "MIT",
   "icon": "images/vow.png",
   "categories": [
     "Programming Languages",
+    "Debuggers",
     "Snippets"
   ],
   "engines": {
@@ -16,14 +17,16 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "onLanguage:vow"
+    "onLanguage:vow",
+    "onDebugResolve:vow"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Checking and running need a trusted workspace.",
+      "description": "Checking, running and debugging need a trusted workspace.",
       "restrictedConfigurations": [
-        "vow.path"
+        "vow.path",
+        "vow.gdbPath"
       ]
     }
   },
@@ -68,12 +71,23 @@
         "command": "vow.check",
         "title": "Check File",
         "category": "Vow"
+      },
+      {
+        "command": "vow.debug",
+        "title": "Debug File",
+        "category": "Vow",
+        "icon": "$(debug-alt)"
       }
     ],
     "menus": {
       "editor/title/run": [
         {
           "command": "vow.run",
+          "when": "resourceLangId == vow",
+          "group": "navigation"
+        },
+        {
+          "command": "vow.debug",
           "when": "resourceLangId == vow",
           "group": "navigation"
         }
@@ -85,6 +99,10 @@
         },
         {
           "command": "vow.check",
+          "when": "resourceLangId == vow"
+        },
+        {
+          "command": "vow.debug",
           "when": "resourceLangId == vow"
         }
       ]
@@ -101,9 +119,73 @@
         "vow.checkOnSave": {
           "type": "boolean",
           "default": true,
-          "description": "Show compiler errors when a Vow file is opened or saved."
+          "description": "Show errors when a file is opened or saved, if live help is off or the compiler is too old for it."
+        },
+        "vow.liveHelp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Completion, hover, go to definition and errors as you type."
+        },
+        "vow.gdbPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to GDB 14 or newer, for debugging. Leave empty to find it."
         }
       }
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "vow"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "vow",
+        "label": "Vow",
+        "languages": [
+          "vow"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .vow file to debug.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "What to pass to the program.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The folder to run in. The file's own folder if left out."
+              },
+              "externalConsole": {
+                "type": "boolean",
+                "description": "Windows: give the program its own console window, for programs that ask for input.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "vow",
+            "request": "launch",
+            "name": "Debug Vow file",
+            "program": "${file}"
+          }
+        ]
+      }
+    ]
   }
 }

@@ -1,0 +1,18 @@
+record Player {
+    name: String
+    health: Int
+}
+
+vow hit(player: edit Player, damage: Int) {
+    player.health = max(player.health - damage, 0)
+}
+
+vow is_alive(player: Player) -> Bool { player.health > 0 }
+
+vow main() uses Console {
+    var hero = Player { name: "Robin", health: 20 }
+    hit(edit hero, 15)
+    print("{hero.name}: {hero.health}, alive: {hero.is_alive()}")
+    hit(edit hero, 15)
+    print("{hero}, alive: {hero.is_alive()}")
+}

@@ -24,7 +24,7 @@ fn vow(args: &[&str], input: &str) -> Output {
     c.wait_with_output().unwrap()
 }
 
-/// Runs the cases on a few threads. Four tests run at once, so three each
+/// Runs the cases on a few threads. Several tests run at once, so three each
 /// keeps the total near the core count of an ordinary machine.
 fn each(dir: &str, f: impl Fn(&str, &PathBuf) -> Result<(), String> + Sync) {
     let all = files(dir);
@@ -65,6 +65,12 @@ fn passes(dir: &str) {
 fn pass() {
     passes("tests/pass");
     let _ = std::fs::remove_file("vow_test.tmp");
+}
+
+/// Programs of earlier versions, which have to keep working: docs/stability.md.
+#[test]
+fn stable() {
+    passes("tests/stable/0.4");
 }
 
 #[test]

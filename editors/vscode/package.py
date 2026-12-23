@@ -4,8 +4,8 @@ from xml.sax.saxutils import escape
 
 here = os.path.dirname(os.path.abspath(__file__))
 p = json.load(open(here + "/package.json", encoding="utf-8"))
-files = ["package.json", "README.md", "extension.js", "language-configuration.json", "syntaxes/vow.tmLanguage.json", "snippets/vow.json", "images/vow.png", "images/vow-file.png"]
-types = {"json": "application/json", "js": "application/javascript", "md": "text/markdown", "png": "image/png", "vsixmanifest": "text/xml"}
+files = ["package.json", "README.md", "extension.js", "client.js", "language-configuration.json", "syntaxes/vow.tmLanguage.json", "snippets/vow.json", "images/vow.png", "images/vow-file.png"]
+types = {"json": "application/json", "js": "application/javascript", "md": "text/markdown", "png": "image/png", "py": "text/x-python", "vsixmanifest": "text/xml"}
 manifest = f"""<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
@@ -30,4 +30,6 @@ with zipfile.ZipFile(here + "/vow.vsix", "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("extension.vsixmanifest", manifest)
     z.writestr("[Content_Types].xml", content)
     for f in files: z.write(f"{here}/{f}", "extension/" + f)
+    # How the debugger shows values; `vow debug` uses the same file.
+    z.write(here + "/../../src/debug.py", "extension/debug.py")
 print("wrote", here + "/vow.vsix")

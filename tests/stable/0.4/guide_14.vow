@@ -1,0 +1,39 @@
+const FILE: String = "todo.txt"
+
+record Item { text: String, done: Bool }
+
+vow load() -> List<Item> uses File {
+    let text = when read_file(FILE) { Ok(t) => t.clone(), Err(_) => return [] }
+    var tasks: List<Item> = []
+    for line in text.split("\n") {
+        if line.len() < 3 { continue }
+        tasks.push(Item { text: line.slice(2, line.len()), done: line[0] == 'x' })
+    }
+    tasks
+}
+
+vow save(tasks: List<Item>) -> Result<Unit, String> uses File {
+    let lines = tasks.map(|t| "{if t.done { "x" } else { "-" }} {t.text}\n")
+    write_file(FILE, lines.join(""))
+}
+
+vow show(tasks: List<Item>) uses Console {
+    if tasks.len() == 0 { print("Nothing to do!") }
+    for i, t in tasks { print("{i + 1}. [{if t.done { "x" } else { " " }}] {t.text}") }
+}
+
+vow main() -> Result<Unit, String> uses Console, Env, File {
+    let words = args()
+    var tasks = load()
+    if words.len() == 2 && words[0] == "add" {
+        tasks.push(Item { text: words[1].clone(), done: false })
+        save(tasks)?
+    } else if words.len() == 2 && words[0] == "done" {
+        let n = parse_int(words[1]).unwrap_or(0)
+        if n < 1 || n > tasks.len() { return Err("there is no task {words[1]}") }
+        tasks[n - 1].done = true
+        save(tasks)?
+    }
+    show(tasks)
+    Ok(unit())
+}

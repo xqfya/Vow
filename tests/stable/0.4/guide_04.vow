@@ -1,0 +1,17 @@
+/// The price with tax, in cents.
+vow with_tax(price: Int, percent: Int) -> Int {
+    price + price * percent / 100
+}
+
+vow divide(a: Int, b: Int) -> Int
+    expects b != 0
+    promises result * b <= a
+{
+    a / b
+}
+
+vow main() uses Console {
+    print("{with_tax(1000, 21)}")
+    print("{1000.with_tax(21)}")
+    print("{divide(17, 5)}")
+}

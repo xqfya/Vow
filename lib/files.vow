@@ -1,0 +1,66 @@
+// Folders, and reading and writing the terminal byte for byte.
+
+/// Makes one folder. True if it is there afterwards.
+builtin vow make_dir_raw(path: String) -> Bool uses File
+/// Removes an empty folder, or a link to one.
+builtin vow remove_dir_raw(path: String) -> Bool uses File
+/// Renames a file or folder, replacing `to` if it is a file that exists.
+builtin vow move_file(from: String, to: String) -> Bool uses File
+/// Size in bytes, or -1 if there is no such file.
+builtin vow file_size(path: String) -> Int uses File
+builtin vow folder_exists(path: String) -> Bool uses File
+/// Lets a file be changed or deleted that Windows marks as read-only.
+builtin vow make_writable(path: String) uses File
+builtin vow list_dir_into(path: String, out: edit String) -> Bool uses File
+
+/// What this program was built for, such as `windows-x86_64`, `linux-x86_64`
+/// or `macos-aarch64`.
+builtin vow platform() -> String
+
+/// Adds exactly `count` bytes of input to `out`. False if there are fewer.
+builtin vow read_bytes_into(count: Int, out: edit String) -> Bool uses Console
+/// Prints without a new line, and at once.
+builtin vow write_text(text: String) uses Console
+
+/// Makes a folder and the ones above it.
+vow make_dirs(path: String) uses File {
+    let p = path.replace_all("\\", "/")
+    for i in 1..p.len() { if p[i] == '/' && p[i - 1] != ':' { make_dir_raw(p.slice(0, i)) } }
+    make_dir_raw(p)
+}
+/// What is in a folder; names of folders end in `/`.
+vow list_dir(path: String) -> List<String> uses File {
+    var out = ""
+    if !list_dir_into(path, edit out) || out == "" { return [] }
+    out.slice(0, out.len() - 1).split("\n")
+}
+/// Removes a folder and what is in it. Links are removed, not followed.
+vow remove_dirs(path: String) uses File {
+    if remove_dir_raw(path) { return }
+    for f in list_dir(path) {
+        if f.has_at(f.len() - 1, "/") {
+            remove_dirs("{path}/{f.slice(0, f.len() - 1)}")
+        } else if !remove_file("{path}/{f}") {
+            make_writable("{path}/{f}")
+            remove_file("{path}/{f}")
+        }
+    }
+    remove_dir_raw(path)
+}
+/// The part of a path before the last slash, or "".
+vow folder_of(path: String) -> String {
+    var i = path.len()
+    while i > 0 && path[i - 1] != '/' && path[i - 1] != '\\' { i -= 1 }
+    path.slice(0, max(i - 1, 0))
+}
+/// Writes a file, and makes its folder, so that a crash leaves either the old or the new one.
+vow save_file(path: String, text: String) -> Result<Unit, String> uses File, Env {
+    if folder_of(path) != "" { make_dirs(folder_of(path)) }
+    let part = "{path}.{process_id()}.part"
+    write_file(part, text)?
+    if !move_file(part, path) {
+        remove_file(part)
+        return Err("cannot write {path}")
+    }
+    Ok(unit())
+}

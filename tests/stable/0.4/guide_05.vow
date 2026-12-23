@@ -1,0 +1,10 @@
+vow shout(text: String) uses Console {
+    print("{text}!")
+}
+
+vow double(n: Int) -> Int { n * 2 }
+
+vow main() uses Console {
+    shout("ready")
+    print("{double(21)}")
+}

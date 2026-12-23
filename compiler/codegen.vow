@@ -9,6 +9,7 @@ import "borrow.vow"
 const RUNTIME: String = embed("../src/runtime.h")
 /// Only programs that use the network, processes or windows get this part.
 const SYSTEM: String = embed("../src/system.h")
+const FILES: String = embed("../src/files.h")
 const NATIVE: String = embed("../src/native.h")
 const SECRET: String = embed("../src/secret.h")
 const BUILTINS: String = embed("../lib/builtins.txt")
@@ -85,6 +86,9 @@ record Gen {
     f: Int
     /// Whether the program has C pointers.
     raw: Bool
+    /// Says which line of Vow each statement comes from, and keeps the names of
+    /// variables, for debuggers.
+    lines: Bool
     links: List<String>
 }
 
@@ -120,12 +124,24 @@ vow c_str(b: String) -> String {
 
 vow new_gen(c: take Checker) -> Gen {
     Gen {
-        c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0, raw: false, links: []
+        c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0, raw: false, lines: false, links: []
     }
 }
-vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
+vow generate(x: Input, c: take Checker, main: Option<Int>, lines: Bool) -> String {
     var g = new_gen(c)
-    for i in 0..x.fns.len() { gen_fn(x, edit g, i, x.fns[i]) }
+    g.lines = lines
+    for i in 0..x.fns.len() {
+        let from = g.out.len()
+        let part = g.threads.len()
+        gen_fn(x, edit g, i, x.fns[i])
+        if lines && is_some(x.fns[i].body) {
+            let own = x.fns[i].locals.clone()
+            let a = with_names(g.out.slice(from, g.out.len()), own)
+            let b = with_names(g.threads.slice(part, g.threads.len()), own)
+            g.out = "{g.out.slice(0, from)}{a}"
+            g.threads = "{g.threads.slice(0, part)}{b}"
+        }
+    }
     when main {
         Some(m) => gen_main(x, edit g, x.fns[m])
         None => {}
@@ -134,6 +150,7 @@ vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
 }
 /// Writes what is still missing, and puts everything together.
 vow finish_c(x: Input, g: edit Gen) -> String {
+    if g.lines { g.line("#line 1 \"<vow>\"") }
     while true {
         when g.queue.pop() {
             Some(h) => helper_body(x, edit g, h.kind, h.ty)
@@ -141,12 +158,13 @@ vow finish_c(x: Input, g: edit Gen) -> String {
         }
     }
     let system = if g.out.contains("sys_") { SYSTEM } else { "" }
+    let files = if g.out.contains("dir_") || g.out.contains("DIR_") { FILES } else { "" }
     let secret = if g.out.contains("secret_") { SECRET } else { "" }
     // The build step reads these lines.
     var native = if g.raw { "#define VOW_RAW\n" } else { "" }
     for l in g.links { native += "/* vow-link: {l} */\n" }
     if g.out.contains("native_open") { native += NATIVE }
-    [RUNTIME, system, secret, native, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
+    [RUNTIME, system, files, secret, native, g.types.clone(), g.protos.clone(), g.threads.clone(), g.out.clone()].join("\n")
 }
 vow gen_main(x: Input, g: edit Gen, f: TFn) {
     g.line("int main(int argc, char **argv) \{\n  vow_init(argc, argv);")
@@ -234,6 +252,15 @@ vow define(x: Input, g: edit Gen, t: Ty, n: String) {
     }
     if is_enum { s += " \};" }
     g.types += "{s} \} {n};\n"
+    if !g.lines { return }
+    // What debuggers should call its parts: `Name:field,field` for each variant.
+    var parts: List<String> = []
+    for i in 0..g.c.adts[a].variants.len() {
+        var names: List<String> = []
+        for f in g.c.adts[a].variants[i].fields { names.push(f.name.clone()) }
+        parts.push("{g.c.adts[a].variants[i].name}:{names.join(",")}")
+    }
+    g.types += "__attribute__((used)) static const char names_of_{n}[] = {c_str(parts.join("|"))};\n"
 }
 
 // ---- per-type helpers: drop, clone, eq, show, hash ----
@@ -490,6 +517,7 @@ vow gen_fn(x: Input, g: edit Gen, i: Int, f: TFn) {
     }
     g.ret = f.ret.clone()
     g.line("/* {name} */")
+    gen_line(x, edit g, x.p.fns[f.decl].span)
     g.protos += "static {ret} {f.cname}({ps});\n"
     let has_ensures = f.ensures_.len() > 0
     let inner = if has_ensures { "{f.cname}_body" } else { f.cname.clone() }
@@ -670,7 +698,66 @@ vow begin_arg(x: Input, g: edit Gen, m: Mode, e: TExpr) -> Place {
 
 // ---- statements ----
 
+/// Tells debuggers that what follows comes from `s`.
+vow gen_line(x: Input, g: edit Gen, s: Span) {
+    if !g.lines { return }
+    let path = if x.srcs[s.file].path.starts_with("<") { "<vow>" } else { x.srcs[s.file].path.clone() }
+    g.line("#line {position(x.srcs[s.file], s.start).line} {c_str(path)}")
+}
+/// Words that C or its headers already use.
+const C_WORDS: String = " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while asm typeof bool true false near far small hyper interface min max errno stdin stdout stderr unix linux environ "
+/// Gives the locals in C code their names from Vow, where nothing else in that
+/// code has the same one.
+vow with_names(code: String, locals: List<Local>) -> String {
+    var taken: Map<String, Bool> = new_map()
+    var again: Map<String, Int> = new_map()
+    for l in locals { again.insert(l.name.clone(), again.get(l.name).unwrap_or(0) + 1) }
+    var out = ""
+    for pass in 0..2 {
+        var i = 0
+        while i < code.len() {
+            let start = i
+            if code[i] == '"' {
+                i = skip_string(code, i, code.len())
+            } else if is_alpha(code[i]) {
+                while i < code.len() && (is_alpha(code[i]) || is_digit(code[i])) { i += 1 }
+                let word = code.slice(start, i)
+                let n = if word[0] == 'x' && word.len() > 1 { parse_int(word.slice(1, word.len())).unwrap_or(-1) } else { -1 }
+                if pass == 0 {
+                    if n < 0 { taken.insert(word, true) }
+                } else if n >= 0 && n < locals.len() && locals[n].name != "" {
+                    let name = locals[n].name.clone()
+                    let free = !taken.contains(name) && !C_WORDS.contains(" {name} ") && again.get(name).unwrap_or(0) == 1
+                    out += if free { name } else { "{name}_{n}" }
+                } else { out += word }
+                continue
+            } else if is_digit(code[i]) {
+                while i < code.len() && (is_alpha(code[i]) || is_digit(code[i])) { i += 1 }
+            } else { i += 1 }
+            if pass == 1 { out += code.slice(start, i) }
+        }
+    }
+    // C counts its own lines after `#line`, so each stretch becomes one line.
+    var lines: List<String> = []
+    for l in out.split("\n") {
+        let last = lines.len() - 1
+        if l == "" { continue }
+        if l[0] == '#' || last < 0 || lines[last][0] == '#' { lines.push(l.clone()) } else { lines[last] = "{lines[last]} {l}" }
+    }
+    lines.push("")
+    lines.join("\n")
+}
+
 vow gen_stmt(x: Input, g: edit Gen, s: TStmt) {
+    when s {
+        TsLet(_, e) => gen_line(x, edit g, e.span)
+        TsAssign(_, _, _, span) => gen_line(x, edit g, span)
+        TsRange(_, a, _, _, _) => gen_line(x, edit g, a.span)
+        TsEach(_, _, _, xs, _, _) => gen_line(x, edit g, xs.span)
+        TsExpr(e) => gen_line(x, edit g, e.span)
+        // Its condition is evaluated each time around.
+        TsWhile(_, _) => {}
+    }
     when s {
         TsLet(l, e) => {
             let c = c_type(x, edit g, e.ty)
@@ -699,6 +786,7 @@ vow gen_stmt(x: Input, g: edit Gen, s: TStmt) {
         }
         TsWhile(cond, b) => {
             let id = loop_start(edit g, "for (;;) \{")
+            gen_line(x, edit g, cond.span)
             let t = fresh(edit g)
             g.line("bool {t};")
             open(edit g)
@@ -1088,6 +1176,7 @@ vow val(x: Input, g: edit Gen, e: TExpr) -> String {
             for s in ss { gen_stmt(x, edit g, s) }
             when tail {
                 Some(t) => {
+                    gen_line(x, edit g, (*t).span)
                     let v = val(x, edit g, *t)
                     if !(*t).ty.is("Never") && !e.ty.is("Unit") && !e.ty.is("Never") {
                         consume(edit g, v)
@@ -1096,6 +1185,8 @@ vow val(x: Input, g: edit Gen, e: TExpr) -> String {
                 }
                 None => {}
             }
+            // Cleaning up belongs to the closing bracket.
+            gen_line(x, edit g, Span { file: e.span.file, start: max(e.span.end - 1, 0), end: e.span.end })
             close(x, edit g)
             own_it(x, edit g, r, e.ty)
             r

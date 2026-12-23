@@ -1,0 +1,298 @@
+// Packages: `vow new`, `add`, `remove`, `install` and `update`.
+//
+// A package is a Git repository with Vow files in it. `vow.json` lists the ones
+// a project wants, `vow-lock.json` the exact commits it got, and both belong in
+// version control. The files go to `packages/<name>`, which does not.
+// Nothing from a package runs while it is being installed.
+
+import "front.vow"
+import "../lib/json.vow"
+import "../lib/files.vow"
+
+record Wanted { name: String, from: String, version: String, by: String }
+record Got { name: String, from: String, version: String, commit: String }
+
+const MANIFEST: String = "vow.json"
+const LOCK: String = "vow-lock.json"
+
+/// The folder of the project we are in, ending in `/` or empty.
+vow project() -> Option<String> uses File {
+    var up = ""
+    for _i in 0..40 {
+        if file_exists("{up}{MANIFEST}") { return Some(up) }
+        up += "../"
+    }
+    None
+}
+vow good_name(n: String) -> Bool {
+    if n.len() == 0 || n.len() > 64 || !(n[0] >= 'a' && n[0] <= 'z') { return false }
+    // Windows keeps these for devices, whatever comes after them.
+    if ["con", "prn", "aux", "nul"].contains(n) || (n.len() == 4 && (n.starts_with("com") || n.starts_with("lpt"))) { return false }
+    for i in 0..n.len() { if !((n[i] >= 'a' && n[i] <= 'z') || is_digit(n[i]) || n[i] == '_' || n[i] == '-') { return false } }
+    true
+}
+/// Whether another project's address may be used. Only the project itself can
+/// name folders on this computer.
+vow remote(a: String) -> Bool { a.starts_with("https://") || a.starts_with("git@") || a.starts_with("ssh://") }
+/// `github.com/ann/shapes` -> `https://github.com/ann/shapes`.
+vow full_address(a: String) -> Result<String, String> uses File {
+    if a == "" || a[0] == '-' || a.contains("::") || a.contains("\n") { return Err("`{a}` is not an address") }
+    if remote(a) { return Ok(a.clone()) }
+    if a.contains("://") { return Err("packages come over https or ssh, not from `{a}`") }
+    if folder_exists(a) { return Ok(a.replace_all("\\", "/")) }
+    let host = a.split("/")[0].clone()
+    if host.contains(".") && !host.starts_with(".") && a.contains("/") { return Ok("https://{a}") }
+    Err("`{a}` is neither an address such as github.com/ann/shapes nor a folder")
+}
+
+vow read_json(path: String) -> Result<Json, String> uses File {
+    if !file_exists(path) { return Ok(object([])) }
+    when take parse_json(read_file(path)?) { Ok(j) => Ok(j), Err(e) => Err("{path} is not valid: {e}") }
+}
+vow members(j: Json) -> List<Member> { when j { JObject(ms) => ms.clone(), _ => [] } }
+vow wanted(j: Json, by: String) -> Result<List<Wanted>, String> {
+    var out: List<Wanted> = []
+    for m in members(j.at("packages")) {
+        let w = Wanted { name: m.name.clone(), from: m.value.text_at("from"), version: m.value.text_at("version"), by: by.clone() }
+        if !good_name(w.name) { return Err("{by} asks for a package called `{w.name}`, which is not a package name") }
+        if w.version != "" && !good_version(w.version) { return Err("{by} asks for {w.name} `{w.version}`, which is not a version") }
+        out.push(w)
+    }
+    Ok(out)
+}
+vow good_version(v: String) -> Bool {
+    if v == "" || v[0] == '-' || v.contains("..") { return false }
+    for i in 0..v.len() { if !(is_alpha(v[i]) || is_digit(v[i]) || v[i] == '.' || v[i] == '-' || v[i] == '/' || v[i] == '+') { return false } }
+    true
+}
+vow is_commit(c: String) -> Bool {
+    if c.len() != 40 && c.len() != 64 { return false }
+    for i in 0..c.len() { if !(is_digit(c[i]) || (c[i] >= 'a' && c[i] <= 'f')) { return false } }
+    true
+}
+
+vow git(list: List<String>) -> Int uses Process, Env {
+    // A repository cannot make Git run a program or follow a link out of here.
+    set_env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+    set_env("GIT_LFS_SKIP_SMUDGE", "1")
+    var all = ["git", "-c", "core.symlinks=false", "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true", "-c", "advice.detachedHead=false", "-c", "safe.directory=*"]
+    for a in list { all.push(a.clone()) }
+    run_command(all)
+}
+
+/// Where new packages wait until all of them are there.
+vow staging(root: String) -> String uses Env { "{root}packages/.new-{process_id()}" }
+
+/// Gets a package, unless `packages/<name>` has it at `commit` already, and
+/// says which commit it is at.
+vow fetch(root: String, w: Wanted, commit: String) -> Result<String, String> uses Console, File, Process, Env {
+    let home = "{root}packages/{w.name}"
+    if folder_exists(home) {
+        let have = when read_file("{home}/.vow-commit") { Ok(t) => t.clone(), Err(_) => "" }
+        if commit != "" && have == commit { return Ok(have) }
+        if have == "" { return Err("{home} was not made by `vow add`; move it away first") }
+    }
+    print("getting {w.name} from {w.from}")
+    let part = "{staging(root)}/{w.name}"
+    make_dirs(staging(root))
+    // Folders named in vow.json are seen from where it is.
+    let from = if remote(w.from) || w.from.starts_with("/") || w.from.contains(":") { w.from.clone() } else { "{root}{w.from}" }
+    let code = git(["clone", "--quiet", "--no-checkout", "--no-recurse-submodules", "--template=", "--", from, part.clone()])
+    if code == -1 { return Err("Git was not found\n  = help: install it from https://git-scm.com") }
+    if code != 0 { return Err("cannot get {w.name} from {w.from}") }
+    let c = settle(w, commit, part)?
+    remove_dirs("{part}/.git")
+    write_file("{part}/.vow-commit", c)?
+    Ok(c)
+}
+/// Checks out what was asked for and says which commit that is.
+vow settle(w: Wanted, commit: String, part: String) -> Result<String, String> uses File, Process, Env {
+    let tries = if commit != "" { [commit.clone()] } else if w.version == "" { ["HEAD"] } else { ["refs/tags/{w.version}", "refs/remotes/origin/{w.version}", w.version.clone()] }
+    for t in tries {
+        // Only the last one may complain.
+        let last = t == tries[tries.len() - 1]
+        if !last && git(["-C", part.clone(), "show-ref", "--verify", "--quiet", t.clone()]) != 0 { continue }
+        if git(["-C", part.clone(), "checkout", "--quiet", "--detach", t.clone()]) != 0 { continue }
+        let c = read_file("{part}/.git/HEAD")?.trim()
+        if !is_commit(c) || (commit != "" && c != commit) { return Err("{w.name} is not at the commit it should be") }
+        return Ok(c)
+    }
+    Err(if commit != "" { "{w.from} no longer has commit {commit.slice(0, 12)}, which vow-lock.json asks for" } else { "{w.from} has no version `{w.version}`" })
+}
+
+/// Brings `packages` in line with `manifest`, and gives the new lock. `renew`
+/// is the package to look for a newer commit of, or "*" for all of them.
+vow resolve_all(root: String, manifest: Json, renew: String) -> Result<List<Got>, String> uses Console, File, Process, Env {
+    let r = gather(root, manifest, renew)
+    if r.is_ok() {
+        // Only now that everything is there do old packages make way.
+        for f in list_dir(staging(root)) {
+            let name = f.replace_all("/", "")
+            remove_dirs("{root}packages/{name}")
+            if !move_file("{staging(root)}/{name}", "{root}packages/{name}") {
+                remove_dirs(staging(root))
+                return Err("cannot write {root}packages/{name}; is a file in it open?\n  = help: close it, then run `vow install`")
+            }
+        }
+    }
+    remove_dirs(staging(root))
+    if r.is_ok() {
+        // Take away what nothing needs any more.
+        when r {
+            Ok(got) => {
+                for m in members(read_json("{root}{LOCK}")?.at("packages")) {
+                    if good_name(m.name) && !got.any(|g| g.name == m.name) && file_exists("{root}packages/{m.name}/.vow-commit") {
+                        print("removing {m.name}")
+                        remove_dirs("{root}packages/{m.name}")
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    r
+}
+vow is_ok<T, E>(r: Result<T, E>) -> Bool { when r { Ok(_) => true, Err(_) => false } }
+vow gather(root: String, manifest: Json, renew: String) -> Result<List<Got>, String> uses Console, File, Process, Env {
+    let lock = read_json("{root}{LOCK}")?
+    var todo = wanted(manifest, "this project")?
+    var got: List<Got> = []
+    var by: List<String> = []
+    var i = 0
+    while i < todo.len() {
+        let w = todo[i].clone()
+        i += 1
+        if w.by != "this project" && !remote(w.from) { return Err("{w.by} asks for {w.name} from `{w.from}`, which is not a web address") }
+        if w.from == "" || w.from[0] == '-' || w.from.contains("::") { return Err("{w.by} gives no address for {w.name}") }
+        when got.position(|g| g.name == w.name) {
+            Some(k) => {
+                if got[k].from != w.from { return Err("{by[k]} and {w.by} both want a package called {w.name}, but from different places:\n  {got[k].from}\n  {w.from}") }
+                // This project comes first, so its choice of version stands.
+                if w.version != "" && got[k].version != w.version && by[k] != "this project" {
+                    return Err("{by[k]} wants {w.name} {if got[k].version == "" { "(newest)" } else { got[k].version.clone() }}, but {w.by} wants {w.version}\n  = help: choose one: vow add {w.from}@{w.version}")
+                }
+                continue
+            }
+            None => {}
+        }
+        let old = lock.at("packages").at(w.name)
+        let same = old.text_at("from") == w.from && old.text_at("version") == w.version && renew != "*" && renew != w.name
+        let commit = if same { old.text_at("commit") } else { "" }
+        if commit != "" && !is_commit(commit) { return Err("vow-lock.json has a bad commit for {w.name}") }
+        let c = fetch(root, w, commit)?
+        let at = if folder_exists("{staging(root)}/{w.name}") { "{staging(root)}/{w.name}" } else { "{root}packages/{w.name}" }
+        got.push(Got { name: w.name.clone(), from: w.from.clone(), version: w.version.clone(), commit: c })
+        by.push(w.by.clone())
+        for n in wanted(read_json("{at}/{MANIFEST}")?, w.name)? { todo.push(n.clone()) }
+    }
+    Ok(got)
+}
+vow save_lock(root: String, got: List<Got>) -> Result<Unit, String> uses File, Env {
+    var sorted = got.clone()
+    sorted.sort_by(|a, b| a.name < b.name)
+    let ms = sorted.map(|g| Member { name: g.name.clone(), value: object([field("from", g.from), field("version", g.version), field("commit", g.commit)]) })
+    save_file("{root}{LOCK}", "{show_json(object([Member { name: "packages", value: JObject(ms) }]))}\n")
+}
+
+/// What a package can do, from the promises in its functions.
+vow powers(root: String, name: String) -> String uses File {
+    let main = beside("", "{root}packages/{name}/{name}.vow")
+    if !file_exists(main) { return "" }
+    let f = check_program(main, new_map(), false, -1)
+    if !f.parsed { return "it has errors" }
+    let own = beside("", "{root}packages/")
+    var found: List<String> = []
+    for g in f.x.p.fns {
+        if !f.x.srcs[g.span.file].path.starts_with(own) { continue }
+        for e in g.effects { if !found.contains(e) { found.push(e.clone()) } }
+    }
+    found.sort()
+    if found.len() == 0 { "it only computes" } else { "it can use: {found.join(", ")}" }
+}
+
+/// The name a package gives itself, or one made from its address.
+vow name_from(address: String) -> String {
+    var a = address.clone()
+    while a.has_at(max(a.len() - 1, 0), "/") { a = a.slice(0, a.len() - 1) }
+    let parts = a.replace_all(":", "/").split("/")
+    var n = parts[parts.len() - 1].clone()
+    if n.len() > 4 && n.has_at(n.len() - 4, ".git") { n = n.slice(0, n.len() - 4) }
+    var out = ""
+    for i in 0..n.len() { out.push(if n[i] >= 'A' && n[i] <= 'Z' { n[i] + 32 } else { n[i] }) }
+    if out.len() > 4 && out.starts_with("vow-") { out.slice(4, out.len()) } else { out }
+}
+
+vow add_package(given: String, called: String) -> Result<Unit, String> uses Console, File, Process, Env {
+    // The version follows the last `@` after the last slash.
+    var cut = given.len()
+    for i in 0..given.len() {
+        if given[i] == '@' && i > 0 && !given.slice(i, given.len()).contains(":") && given.slice(0, i).contains("/") { cut = i }
+    }
+    let version = if cut < given.len() { given.slice(cut + 1, given.len()) } else { "" }
+    if cut < given.len() && !good_version(version) { return Err("`{version}` is not a version") }
+    let root = project().unwrap_or("")
+    var from = full_address(given.slice(0, cut))?
+    if !remote(from) && root != "" && !from.starts_with("/") && !from.contains(":") {
+        return Err("to add a folder by its relative path, run this in the folder that holds {MANIFEST}")
+    }
+    let name = if called == "" { name_from(from) } else { called.clone() }
+    if !good_name(name) { return Err("`{name}` cannot be a package name\n  = help: choose one in small letters: vow add {given} <name>") }
+    var manifest = read_json("{root}{MANIFEST}")?
+    var list = manifest.at("packages")
+    if list == Null { list = object([]) }
+    let old = list.at(name)
+    if old != Null && old.text_at("from") != from { return Err("there already is a package called {name}, from {old.text_at("from")}\n  = help: give this one another name: vow add {given} <name>") }
+    var entry = object([field("from", from)])
+    if version != "" { entry.set("version", JString(version.clone())) }
+    list.set(name, entry)
+    manifest.set("packages", list)
+    let got = resolve_all(root, manifest, name)?
+    save_file("{root}{MANIFEST}", "{show_json(manifest)}\n")?
+    save_lock(root, got)?
+    let c = when got.position(|g| g.name == name) { Some(i) => got[i].commit.slice(0, 12), None => "" }
+    print("added {name}{if version == "" { "" } else { " {version}" }} ({c})")
+    let can = powers(root, name)
+    if can == "" {
+        print("note: it has no {name}.vow, so import its files by name, like \"pkg:{name}/file\"")
+    } else {
+        print("{can}")
+        print("use it with: import \"pkg:{name}\"")
+    }
+    Ok(unit())
+}
+
+vow remove_package(name: String) -> Result<Unit, String> uses Console, File, Process, Env {
+    let root = when project() { Some(r) => r, None => return Err("there is no {MANIFEST} here") }
+    var manifest = read_json("{root}{MANIFEST}")?
+    var ms = members(manifest.at("packages"))
+    let i = when ms.position(|m| m.name == name) { Some(i) => i, None => return Err("this project has no package called {name}") }
+    ms.remove(i)
+    manifest.set("packages", JObject(ms))
+    let got = resolve_all(root, manifest, "")?
+    save_file("{root}{MANIFEST}", "{show_json(manifest)}\n")?
+    save_lock(root, got)
+}
+
+vow install_packages(renew: String) -> Result<Unit, String> uses Console, File, Process, Env {
+    let root = when project() { Some(r) => r, None => return Err("there is no {MANIFEST} here\n  = help: make a project with `vow new <name>`, or add a package") }
+    let manifest = read_json("{root}{MANIFEST}")?
+    if renew != "" && renew != "*" && manifest.at("packages").at(renew) == Null && read_json("{root}{LOCK}")?.at("packages").at(renew) == Null {
+        return Err("this project has no package called {renew}")
+    }
+    let got = resolve_all(root, manifest, renew)?
+    save_lock(root, got)?
+    for g in got { print("{g.name}{if g.version == "" { "" } else { " {g.version}" }} ({g.commit.slice(0, 12)})") }
+    print(if got.len() == 0 { "no packages" } else { "{got.len()} package(s) ready" })
+    Ok(unit())
+}
+
+vow new_project(name: String) -> Result<Unit, String> uses Console, File, Env {
+    if !good_name(name) { return Err("`{name}` cannot be a project name; use small letters, digits, `-` and `_`") }
+    if folder_exists(name) || file_exists(name) { return Err("{name} already exists") }
+    make_dirs(name)
+    write_file("{name}/{MANIFEST}", "{show_json(object([field("name", name), Member { name: "packages", value: object([]) }]))}\n")?
+    write_file("{name}/.gitignore", "packages/\n*.exe\n")?
+    write_file("{name}/main.vow", "vow main() uses Console \{\n    print(\"Hello from {name}!\")\n\}\n")?
+    print("made {name}\n\n  cd {name}\n  vow run main.vow")
+    Ok(unit())
+}

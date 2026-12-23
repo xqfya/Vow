@@ -1,0 +1,267 @@
+// From files to checked functions, for the compiler and the editor server.
+
+import "codegen.vow"
+
+const PRELUDE: String = embed("../lib/prelude.vow")
+
+/// The standard library, which `import "std:name"` finds.
+const OWN: String = "<vow>/"
+
+vow own_source(name: String) -> Option<String> {
+    when name {
+        "crypto.vow" => Some(embed("../lib/crypto.vow"))
+        "ffi.vow" => Some(embed("../lib/ffi.vow"))
+        "files.vow" => Some(embed("../lib/files.vow"))
+        "json.vow" => Some(embed("../lib/json.vow"))
+        "locked.vow" => Some(embed("../lib/locked.vow"))
+        "secret.vow" => Some(embed("../lib/secret.vow"))
+        "sha1.vow" => Some(embed("../lib/sha1.vow"))
+        "system.vow" => Some(embed("../lib/system.vow"))
+        "unicode.vow" => Some(embed("../lib/unicode.vow"))
+        "vault64.vow" => Some(embed("../lib/vault64.vow"))
+        "window.vow" => Some(embed("../lib/window.vow"))
+        "zip.vow" => Some(embed("../lib/zip.vow"))
+        "nfc.txt" => Some(embed("../lib/nfc.txt"))
+        _ => None
+    }
+}
+/// Reads a file, or its unsaved text if an editor has it open.
+vow read_source(path: String, open: Map<String, String>) -> Option<String> uses File {
+    if path.starts_with(OWN) { return own_source(path.slice(OWN.len(), path.len())) }
+    if open.len() > 0 { when open.get(path) { Some(t) => return Some(t), None => {} } }
+    when take read_file(path) { Ok(t) => Some(t), Err(_) => None }
+}
+
+/// The folder of the package that a file belongs to, or "".
+vow package_folder(path: String) -> String {
+    let parts = path.split("/")
+    var i = parts.len() - 2
+    while i > 0 {
+        if parts[i - 1] == "packages" {
+            var out = ""
+            for k in 0..i + 1 { out += "{parts[k]}/" }
+            return out
+        }
+        i -= 1
+    }
+    ""
+}
+/// A package may only read its own files, whoever builds it.
+vow stay_inside(from: String, file: String, span: Span) -> Result<Unit, Diag> {
+    let home = package_folder(from)
+    if home == "" || file.starts_with(home) { return Ok(unit()) }
+    err(span, "a package cannot use files outside its own folder")
+}
+
+/// Finds what `import "name"` in the file `from` means:
+///   std:json        a part of the standard library
+///   pkg:shapes      packages/shapes/shapes.vow, here or in a folder above
+///   pkg:shapes/x    another file of that package
+vow find_import(from: String, name: String, span: Span) -> Result<String, Diag> uses File {
+    let file = if name.len() > 4 && name.has_at(name.len() - 4, ".vow") { name.clone() } else { "{name}.vow" }
+    if name.starts_with("std:") {
+        let f = "{OWN}{file.slice(4, file.len())}"
+        if is_some(own_source(f.slice(OWN.len(), f.len()))) { return Ok(f) }
+        return err_help(span, "the standard library has no `{name.slice(4, name.len())}`", "it has: crypto, ffi, files, json, secret, sha1, system, unicode, vault64, window, zip")
+    }
+    if name.starts_with("pkg:") {
+        let rest = if name.contains("/") { file.slice(4, file.len()) } else { "{name.slice(4, name.len())}/{file.slice(4, file.len())}" }
+        var up = ""
+        for i in 0..40 {
+            let f = beside(from, "{up}packages/{rest}")
+            if file_exists(f) { return Ok(f) }
+            up += "../"
+        }
+        return err_help(span, "cannot find the package file `{rest}`", "add the package first: vow add <address>")
+    }
+    let f = beside(from, name)
+    stay_inside(from, f, span)?
+    if !f.starts_with(OWN) && !file_exists(f) { return err(span, "cannot find {f}") }
+    Ok(f)
+}
+
+/// `path` relative to the folder of the file `from`, always with `/`.
+vow beside(from: String, path: String) -> String {
+    var dir = 0
+    for i in 0..from.len() { if from[i] == '/' || from[i] == '\\' { dir = i + 1 } }
+    var out: List<String> = []
+    for part in "{from.slice(0, dir)}{path}".replace_all("\\", "/").split("/") {
+        if part == "." { continue }
+        let up = part == ".." && out.len() > 0 && out[out.len() - 1] != ".." && out[out.len() - 1] != ""
+        if up { out.pop() } else { out.push(part.clone()) }
+    }
+    out.join("/")
+}
+
+/// Replaces `embed("path")` with that file's contents, as a string literal.
+vow embed_files(toks: List<Token>, path: String, open: Map<String, String>) -> Result<List<Token>, Diag> uses File {
+    var out: List<Token> = []
+    var i = 0
+    while i < toks.len() {
+        var name: Option<String> = None
+        if i + 3 < toks.len() && toks[i].tok == KIdent("embed") && toks[i + 1].tok == KP("(") && toks[i + 3].tok == KP(")") {
+            when toks[i + 2].tok {
+                KStr(parts) => name = lit_only(parts)
+                _ => {}
+            }
+        }
+        when name {
+            Some(n) => {
+                let f = beside(path, n)
+                let span = toks[i].span.to(toks[i + 3].span)
+                stay_inside(path, f, span)?
+                when read_source(f, open) {
+                    Some(data) => out.push(Token { tok: KStr([SLit(data)]), span: span, nl: toks[i].nl })
+                    None => return err(span, "cannot find {f}")
+                }
+                i += 4
+            }
+            None => {
+                out.push(toks[i].clone())
+                i += 1
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Loads a file and everything it imports, each file once.
+vow load(path: String, open: Map<String, String>, srcs: edit List<Source>, items: edit List<Item>) -> Result<Unit, Diag> uses File {
+    for s in srcs { if s.path == path { return Ok(unit()) } }
+    var text = when read_source(path, open) {
+        Some(t) => t
+        None => return err(Span { file: -1, start: 0, end: 0 }, "cannot read {path}")
+    }
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text = text.slice(3, text.len()) }
+    let file = srcs.len()
+    srcs.push(new_source(path, text))
+    var rest = parse(embed_files(lex(text, file, 0, text.len())?, path, open)?)?
+    rest.reverse()
+    while true {
+        when rest.pop() {
+            Some(it) => {
+                when it {
+                    IImport(q, span) => {
+                        let f = find_import(path, q, span)?
+                        load(f, open, edit srcs, edit items)?
+                    }
+                    _ => {}
+                }
+                items.push(it)
+            }
+            None => break
+        }
+    }
+    Ok(unit())
+}
+
+vow before(a: Diag, b: Diag) -> Bool {
+    a.span.file < b.span.file || (a.span.file == b.span.file && a.span.start < b.span.start)
+}
+/// Sorts errors by position and drops repeats.
+vow tidy(errs: take List<Diag>) -> List<Diag> {
+    var xs = errs
+    for i in 1..xs.len() {
+        var j = i
+        while j > 0 && before(xs[j], xs[j - 1]) {
+            xs.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    var out: List<Diag> = []
+    for d in xs {
+        let n = out.len()
+        if n == 0 || out[n - 1].span != d.span || out[n - 1].msg != d.msg { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Checks a generic function as written, for any type it allows.
+vow check_general(p: Program, c: edit Checker, d: Int) -> Result<Unit, Diag> {
+    let targs = p.fns[d].generics.map(|g| prim("'{g}"))
+    let f = check_decl(p, edit c, 0, d, p.fns[d], targs)?
+    check_borrows(p, edit c, f)
+}
+vow check_instance(p: Program, c: edit Checker, i: Int) -> Result<TFn, Diag> {
+    let f = check_fn(p, edit c, i)?
+    check_borrows(p, edit c, f)?
+    Ok(f)
+}
+
+
+/// Everything known about a program after checking it.
+record Front { x: Input, c: Checker, errs: List<Diag>, main: Option<Int>, parsed: Bool }
+
+/// Checks the program that starts at `path`. `watch` also collects notes for an
+/// editor, and `probe` is the place in that file to learn more about, or -1.
+vow check_program(path: String, open: Map<String, String>, watch: Bool, probe: Int) -> Front uses File {
+    var srcs = [new_source("<prelude>", PRELUDE)]
+    var items: List<Item> = []
+    var errs: List<Diag> = []
+    let first = when lex(PRELUDE, 0, 0, PRELUDE.len()) { Ok(t) => parse(t), Err(d) => Err(d) }
+    when take first { Ok(list) => items = list, Err(d) => errs.push(d) }
+    when load(path, open, edit srcs, edit items) { Ok(_) => {}, Err(d) => errs.push(d) }
+    let parsed = errs.len() == 0
+    if !parsed { items = [] }
+    let p = declare(items, edit errs)
+    var c = new_checker()
+    c.probe = probe
+    var fns: List<TFn> = []
+    var main: Option<Int> = None
+    if errs.len() == 0 {
+        when roots(p, edit c) { Ok(m) => main = m, Err(d) => errs.push(d) }
+    }
+    if errs.len() > 0 { return Front { x: Input { p: p, fns: fns, srcs: srcs }, c: c, errs: errs, main: None, parsed: parsed } }
+    c.watch = watch
+    c.general = true
+    var broken: List<Int> = []
+    for d in 0..p.fns.len() {
+        if p.fns[d].generics.len() == 0 || p.fns[d].kind == Builtin { continue }
+        when check_general(p, edit c, d) {
+            Ok(_) => {}
+            Err(e) => {
+                broken.push(d)
+                errs.push(e)
+            }
+        }
+    }
+    c.general = false
+    var bad = 0
+    // Checking a function may request more generic instances.
+    while fns.len() + bad < c.insts.len() {
+        let i = fns.len() + bad
+        if broken.contains(c.insts[i].decl) {
+            bad += 1
+            continue
+        }
+        c.watch = watch && c.insts[i].targs.len() == 0
+        when check_instance(p, edit c, i) {
+            Ok(f) => fns.push(f)
+            Err(d) => {
+                bad += 1
+                let from = c.insts[i].span
+                if d.span.file == 0 && from.file != 0 {
+                    // Errors inside library generics are the caller's to fix.
+                    var names: List<String> = []
+                    for t in c.insts[i].targs { names.push(show(t)) }
+                    errs.push(Diag { span: from, msg: "`{p.fns[c.insts[i].decl].name}` cannot be used with {names.join(", ")}: {d.msg}", help: "" })
+                } else {
+                    errs.push(d)
+                }
+            }
+        }
+    }
+    errs = tidy(errs)
+    if errs.len() == 0 {
+        when main {
+            Some(m) => {
+                let good = Ty { name: "Result", args: [prim("Unit"), prim("String")] }
+                if !fns[m].ret.is("Unit") && fns[m].ret != good {
+                    errs.push(Diag { span: p.fns[fns[m].decl].span, msg: "`main` has an unsupported return type", help: "return nothing, or `Result<Unit, String>`" })
+                }
+            }
+            None => {}
+        }
+    }
+    Front { x: Input { p: p, fns: fns, srcs: srcs }, c: c, errs: errs, main: main, parsed: parsed }
+}

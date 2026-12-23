@@ -1,0 +1,7 @@
+target/
+*.exe
+__pycache__/
+account.dat
+*.vow.c
+/vow
+packages/

@@ -20,10 +20,14 @@ vow main() uses Console {
 }
 ```
 
+**New to Vow? Start with [docs/guide.md](docs/guide.md).** There is also a
+[reference](docs/reference.md), a [list of the library](docs/library.md), and
+[what stays the same](docs/stability.md) between versions.
+
 ## Use it
 
 Needs Rust to build the compiler, and GCC or Clang to compile Vow programs
-(set `VOW_CC` to pick one).
+(set `VOW_CC` to pick one). `build.bat` or `sh build.sh` does the first two steps:
 
 ```
 cargo build --release                                        # the Rust one
@@ -44,6 +48,18 @@ target/release/vow build compiler/main.vow -o vow.exe        # the Vow one
 | `edit`, `take` | may change an argument, takes it for good |
 | `expects`, `promises` | what must be true before and after a call |
 | `pact`, `keeps` | functions a type must have, and a type having them |
+
+## Packages and debugging
+
+```
+vow new game                                  # a project
+vow add github.com/ann/shapes@v1.0            # a package, from its Git repository
+vow debug main.vow                            # step through it with GDB
+```
+
+Packages are pinned to exact commits in `vow-lock.json`, run nothing when
+installed, and cannot use files outside their folder. `vow add` says which effects a
+package has. There is no central list of packages: an address is all it takes.
 
 ## Encrypted programs
 
@@ -79,7 +95,10 @@ It covers VS Code, Cursor, Kiro, Windsurf, VSCodium, Antigravity, Trae, Positron
 and Void, whichever are installed; `--remove` takes it out again. For others based
 on VS Code, choose "Install from VSIX..." and pick `editors/vscode/vow.vsix`.
 
-The extension adds highlighting, snippets, a Run button, and errors as you save.
+The extension adds completion, errors as you type, go to definition, hover,
+references, an outline, highlighting, snippets, and buttons to run and debug.
+Debugging needs GDB 14 or newer. Other editors can use `vow lsp`; see
+[docs/reference.md](docs/reference.md#editors).
 The Windows script changes the current user only, and `-Uninstall` undoes it.
 `py assets/make.py` redraws the logo and `python editors/vscode/package.py`
 repacks the extension.
@@ -175,7 +194,7 @@ nothing to race on. `break`, `return` and `?` cannot leave one. All of this need
 ## Calling C
 
 ```
-import "lib/ffi.vow"
+import "std:ffi"
 
 extern "user32" vow beep(kind: U32) -> I32 = "MessageBeep"   // a library, and C's name
 extern vow printf(format: Ptr<U8>, ...) -> I32               // any number of arguments
@@ -219,7 +238,8 @@ print("{unsafe { (version.call)() }}")
 A library stays loaded while anything found in it is in use. `unload` lets go of
 it early, and says whether it was the last user. The type of a symbol is
 your word: nothing can check it. A name without a folder is looked for beside
-the program and in Windows itself, never in the current folder.
+the program and in Windows itself, never in the current folder. On Linux it is
+looked for where the system does.
 `examples/native.vow` shows calls in both directions.
 
 ## LLVM
@@ -240,27 +260,25 @@ the runtime and for linking.
 - `--fast-math` lets sums of floats be reordered. Results can differ in the last
   digits, and that is what allows a dot product to be vectorised.
 - `--target` writes for another system: `x86_64-unknown-linux-gnu` or
-  `aarch64-unknown-linux-gnu`. Set `VOW_CC` to its C compiler. LLVM accepts the
-  code for these, but no such program has been run yet.
-- C records can only be passed by value on Windows; use a pointer elsewhere.
+  `aarch64-unknown-linux-gnu`. Set `VOW_CC` to its C compiler. Programs for Linux on
+  x86-64 are tested, those for ARM are not.
 - Only the compiler in Vow has this. The Rust one just has to build that one.
 
 ## Libraries
 
-Programs import these from `lib/` when they need them. `system.vow` (HTTPS,
-folders, secrets, starting programs) and `window.vow` (one window, drawn by the
-program) work on Windows only. `json.vow`, `zip.vow`, `sha1.vow`, `crypto.vow` (SHA-256,
-scrypt, SHAKE256, AES-256-GCM), `unicode.vow` (NFC) and `vault64.vow` are plain
-Vow. `ffi.vow` is for working with C. `secret.vow` has random bytes and hidden input. The crypto passes the published
-test vectors, but has not been audited and is not hardened against timing attacks. `python tests/selfhost.py` proves that the two compilers agree
-and that Vow rebuilds itself.
+Programs import these with `import "std:name"`. [docs/library.md](docs/library.md)
+lists them. `files` has folders, `system` HTTPS and starting programs, `window` one
+window drawn by the program (Windows only), `ffi` helps with C, and `secret` has
+random bytes and hidden input. `json`, `zip`, `sha1`, `crypto` (SHA-256, scrypt,
+SHAKE256, AES-256-GCM), `unicode` (NFC) and `vault64` are plain Vow. The crypto passes
+the published test vectors, but has not been audited and is not hardened against
+timing attacks.
 
 A big example is Vow Launcher, a Minecraft launcher.
 
 ## Limits today
 
-
-- No async or package manager.
+- No async.
 - A list holds one type, so there is no list of different types keeping a pact;
   use a `choice`. Functions in a pact have no type parameters of their own, and
   one pact cannot require another.
@@ -270,7 +288,8 @@ A big example is Vow Launcher, a Minecraft launcher.
 - C unions, bit fields and packed records have no equivalent yet, and closures
   cannot be passed to C.
 - No GPU code, and no vector types: loops are vectorised by the C compiler or LLVM.
-- No debugger information with `--llvm`.
+- No debugging with `--llvm`, or on a Mac.
+- Windows, and keeping secrets with `protect_into`, only work on Windows.
 - Freeing a very long linked list recurses, and can overflow the stack.
 - Safety checks stop some loops being vectorised. Pointers in `unsafe` code avoid
   them (see `bench/tensor.vow`).
@@ -278,7 +297,7 @@ A big example is Vow Launcher, a Minecraft launcher.
 - A parallel loop runs on a limited number of threads, so its rounds must not
   wait for each other. Use `spawn` for that.
 - `spawn` makes a real system thread each time; there is no pool.
-- Tested on Windows with GCC only.
+- Tested on Windows and Linux with GCC. Mac support is written but has never been run.
 
 ## Licence
 
@@ -314,7 +333,13 @@ a clear message. `VOW_BLESS=1` rewrites the expected output, so review the diff.
 `python tests/selfhost.py` proves the two compilers agree byte for byte on every
 program here, and that the Vow one rebuilds itself unchanged. Run it after any
 change to a compiler, and make the change in both. It also runs everything through
-LLVM, if that is installed. To do just that: `VOW_EXE=./vow.exe VOW_FLAGS=--llvm
+LLVM, if that is installed.
+
+`python tests/tools.py` tests editor help, packages and debugging, and `python
+tests/docs.py` runs every program in `docs/`. On GitHub, `.github/workflows/test.yml`
+runs all of it on Windows, Linux and Mac.
+
+To test only LLVM: `VOW_EXE=./vow.exe VOW_FLAGS=--llvm
 cargo test --release`.
 
 ## How it is built
@@ -328,3 +353,6 @@ use `lib/secret.vow` get `src/secret.h`; `src/native.h` loads libraries. With
 `--llvm`, the runtime and the less common builtins are still that C, reached through
 `src/llvm.h`. `--encrypt` also builds `lib/locked.vow`,
 which is part of the compiler and becomes the start of the encrypted program.
+
+Only the compiler in Vow has the tools: `front` (files to checked functions) serves
+both `main` and `server` (`vow lsp`), and `packages` is the package manager.
