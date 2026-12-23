@@ -1,9 +1,10 @@
 // The Vow compiler, written in Vow.
 
 import "codegen.vow"
+import "llvm.vow"
 
 const PRELUDE: String = embed("../lib/prelude.vow")
-const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n  --encrypt        build a program that asks for a password before it runs\n\nVow needs GCC or Clang. Set VOW_CC to choose one."
+const USAGE: String = "Vow 0.3.0 (self-hosted compiler)\n\n  vow run <file.vow> [args]     build and run\n  vow build <file.vow> [-o out] build an executable\n  vow check <file.vow>          report errors only\n  vow emit-c <file.vow>         print the generated C\n  vow emit-llvm <file.vow>      print the generated LLVM IR\n\noptions (before the file):\n  --debug          faster builds, slower programs\n  --track-memory   report leaks and invalid frees when the program ends\n  --window         no console window, for programs that open their own\n  --encrypt        build a program that asks for a password before it runs\n  --llvm           compile through LLVM instead of C; needs LLVM's opt and llc\n\nwith --llvm or emit-llvm:\n  --cpu <name>     use everything this processor has; `native` is this computer\n  --fast-math      let sums of floats be reordered, so they can be vectorised\n  --target <name>  x86_64-w64-windows-gnu, x86_64-unknown-linux-gnu or\n                   aarch64-unknown-linux-gnu\n\nVow needs GCC or Clang. Set VOW_CC to choose one, and VOW_LLVM to choose the\nfolder that holds opt and llc."
 
 /// Library files the compiler itself builds from, for `--encrypt`.
 const OWN: String = "<vow>/"
@@ -165,7 +166,8 @@ vow check_instance(p: Program, c: edit Checker, i: Int) -> Result<TFn, Diag> {
     Ok(f)
 }
 
-vow compile(given: String, need_main: Bool) -> String uses Console, Env, File {
+/// Gives C, or with `llvm`, LLVM IR and the C it needs.
+vow compile(given: String, need_main: Bool, llvm: Option<Target>, fast: Bool) -> Module uses Console, Env, File {
     let path = beside("", given)
     var srcs = [new_source("<prelude>", PRELUDE)]
     var items: List<Item> = []
@@ -233,7 +235,15 @@ vow compile(given: String, need_main: Bool) -> String uses Console, Env, File {
             if need_main { fail("{path} has no `main` function\n  = help: add `vow main() uses Console \{ ... \}`") }
         }
     }
-    generate(Input { p: p, fns: fns, srcs: srcs }, c, main)
+    let x = Input { p: p, fns: fns, srcs: srcs }
+    when llvm {
+        Some(t) => {
+            let m = generate_llvm(x, c, main, t, fast)
+            if m.problem != "" { fail(m.problem) }
+            m
+        }
+        None => Module { ir: "", support: generate(x, c, main), problem: "" }
+    }
 }
 
 vow exe_suffix() -> String uses Env { if is_windows() { ".exe" } else { "" } }
@@ -257,9 +267,50 @@ vow find_cc() -> String uses Console, Env, File {
     fail("no C compiler found\n  = help: install GCC or Clang, or set VOW_CC to its path")
 }
 
-record Options { debug: Bool, track: Bool, window: Bool }
+/// The folder that holds LLVM's `opt` and `llc`.
+vow find_llvm() -> String uses Console, Env, File {
+    let s = exe_suffix()
+    var dirs: List<String> = []
+    when env("VOW_LLVM") {
+        Some(d) => dirs.push(d)
+        None => {
+            dirs = env("PATH").unwrap_or("").split(if is_windows() { ";" } else { ":" })
+            // Where `rustup component add llvm-tools` puts them.
+            let home = env("RUSTUP_HOME").unwrap_or("{env(if is_windows() { "USERPROFILE" } else { "HOME" }).unwrap_or("")}/.rustup")
+            for host in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+                dirs.push("{home}/toolchains/stable-{host}/lib/rustlib/{host}/bin")
+            }
+        }
+    }
+    for d in dirs { if d != "" && file_exists("{d}/opt{s}") && file_exists("{d}/llc{s}") { return d.clone() } }
+    fail("LLVM's `opt` and `llc` were not found\n  = help: run `rustup component add llvm-tools`, or set VOW_LLVM to the folder they are in")
+}
 
-vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
+/// Turns LLVM IR into the object file `obj`.
+vow assemble(ir: String, obj: String, o: Options) uses Console, Env, File, Process {
+    let dir = find_llvm()
+    let tmp = "{obj}.ll"
+    let best = "{obj}.bc"
+    when write_file(tmp, ir) { Ok(_) => {}, Err(e) => fail(e) }
+    let level = if o.debug { "-O0" } else { "-O3" }
+    let cpu = "-mcpu={o.cpu}"
+    var code = run_command(["{dir}/opt{exe_suffix()}", level.clone(), cpu.clone(), tmp.clone(), "-o", best.clone()])
+    if code == 0 { code = run_command(["{dir}/llc{exe_suffix()}", level, cpu, "-relocation-model=pic", "-filetype=obj", best.clone(), "-o", obj.clone()]) }
+    remove_file(tmp)
+    remove_file(best)
+    if code == -1 { fail("cannot run LLVM from {dir}") }
+    if code != 0 { fail("LLVM rejected Vow's output; if the processor name is right, this is a bug in Vow") }
+}
+
+record Options { debug: Bool, track: Bool, window: Bool, cpu: String, cross: Bool }
+
+vow build(m: Module, out: String, o: Options) uses Console, Env, File, Process {
+    let c = m.support.clone()
+    let obj = "{out}.{process_id()}.vow.o"
+    if o.cross && !is_some(env("VOW_CC")) {
+        fail("building for another system needs its C compiler\n  = help: set VOW_CC to it, for example: aarch64-linux-gnu-gcc")
+    }
+    if m.ir != "" { assemble(m.ir, obj, o) }
     let tmp = "{out}.{process_id()}.vow.c"
     when write_file(tmp, c) {
         Ok(_) => {}
@@ -269,9 +320,9 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
     var cmd = [cc.clone(), "-std=gnu11", "-w", "-pthread", "-fno-math-errno", "-ffp-contract=off", if o.debug { "-O0" } else { "-O2" }]
     if o.track { cmd.push("-DVOW_TRACK") }
     if is_windows() {
-        cmd.push("-static")
+        if !o.cross { cmd.push("-static") }
         if o.window { cmd.push("-mwindows") }
-        cmd.push("-Wl,--stack,67108864")
+        if !o.cross { cmd.push("-Wl,--stack,67108864") }
         // MinGW's compiler needs its own folder on PATH to find its DLLs.
         var end = 0
         for i in 0..cc.len() { if cc[i] == '/' || cc[i] == '\\' { end = i } }
@@ -279,7 +330,9 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
     }
     // C pointers may look at the same memory as different types.
     if c.contains("\n#define VOW_RAW\n") { cmd.push("-fno-strict-aliasing") }
-    for a in [tmp.clone(), "-o", out.clone(), "-lm"] { cmd.push(a.clone()) }
+    cmd.push(tmp.clone())
+    if m.ir != "" { cmd.push(obj.clone()) }
+    for a in ["-o", out.clone(), "-lm"] { cmd.push(a.clone()) }
     for l in links(c) {
         // A path names a file; anything else is a library to look for.
         if l.contains("/") || l.contains(".") {
@@ -296,6 +349,7 @@ vow build(c: String, out: String, o: Options) uses Console, Env, File, Process {
     }
     let code = run_command(cmd)
     remove_file(tmp)
+    if m.ir != "" { remove_file(obj) }
     if code == -1 { fail("cannot run {cc}") }
     if code != 0 { fail("the C compiler rejected Vow's output; this is a bug in Vow") }
 }
@@ -314,11 +368,11 @@ vow links(c: String) -> List<String> {
 }
 
 /// Builds a program that holds `c`'s program encrypted; see lib/locked.vow.
-vow build_locked(c: String, out: String, o: Options) uses Console, Env, File, Process {
+vow build_locked(m: Module, out: String, o: Options) uses Console, Env, File, Process {
     let plain = "{out}.{process_id()}.plain{exe_suffix()}"
     let lock = "{out}.{process_id()}.lock{exe_suffix()}"
-    build(c, plain, o)
-    build(compile("{OWN}locked.vow", true), lock, Options { debug: false, track: o.track, window: false })
+    build(m, plain, o)
+    build(compile("{OWN}locked.vow", true, None, false), lock, Options { debug: false, track: o.track, window: false, cpu: "", cross: false })
     let code = run_command([lock.clone(), plain.clone(), out.clone()])
     remove_file(plain)
     remove_file(lock)
@@ -337,22 +391,61 @@ vow flag(list: edit List<String>, name: String) -> Bool {
     false
 }
 
+/// Removes option `name` and the word after it, and gives that word.
+vow setting(list: edit List<String>, name: String) -> Option<String> uses Console, Env {
+    for i in 0..list.len() {
+        if list[i].len() >= 4 && list[i].has_at(list[i].len() - 4, ".vow") { return None }
+        if list[i] == name {
+            if i + 1 >= list.len() { fail("`{name}` needs a value") }
+            list.remove(i)
+            return Some(list.remove(i))
+        }
+    }
+    None
+}
+
+
 vow main() uses Console, Env, File, Process {
     var list = args()
-    let o = Options { debug: flag(edit list, "--debug"), track: flag(edit list, "--track-memory"), window: flag(edit list, "--window") }
+    let debug = flag(edit list, "--debug")
+    let track = flag(edit list, "--track-memory")
+    let window = flag(edit list, "--window")
     let encrypt = flag(edit list, "--encrypt")
+    let use_llvm = flag(edit list, "--llvm")
+    let fast = flag(edit list, "--fast-math")
+    let cpu = setting(edit list, "--cpu")
+    let target = setting(edit list, "--target")
     if list.len() < 2 {
         print(USAGE)
         exit(if list.len() == 0 { 0 } else { 2 })
     }
     let file = list[1].clone()
     if encrypt && list[0] != "build" { fail("`--encrypt` only works with `build`") }
+    let through = use_llvm || list[0] == "emit-llvm"
+    if !through && (fast || is_some(cpu) || is_some(target)) { fail("`--cpu`, `--fast-math` and `--target` need `--llvm`") }
+    let here = if is_windows() { "x86_64-w64-windows-gnu" } else { "x86_64-unknown-linux-gnu" }
+    let triple = target.unwrap_or(here.clone())
+    let cross = triple != here
+    if cross && (list[0] == "run" || encrypt) { fail("a program for another system can only be built, not run or encrypted here") }
+    let o = Options { debug: debug, track: track, window: window, cpu: cpu.unwrap_or(if triple.starts_with("x86_64") { "x86-64" } else { "generic" }), cross: cross }
+    var to: Option<Target> = None
+    if through {
+        to = find_target(triple)
+        if !is_some(to) { fail("unknown target `{triple}`\n  = help: use x86_64-w64-windows-gnu, x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu") }
+    }
     when list[0] {
         "check" => {
-            compile(file, false)
+            compile(file, false, None, false)
             print("ok")
         }
-        "emit-c" => print(compile(file, true))
+        "emit-c" => {
+            let m = compile(file, true, None, false)
+            print(m.support)
+        }
+        "emit-llvm" => {
+            let m = compile(file, true, to, fast)
+            print(m.ir)
+        }
         "build" => {
             var out = "{if file.len() > 4 && file.has_at(file.len() - 4, ".vow") { file.slice(0, file.len() - 4) } else { file.clone() }}{exe_suffix()}"
             if list.len() > 2 {
@@ -360,14 +453,14 @@ vow main() uses Console, Env, File, Process {
                 if list.len() < 4 { fail("`-o` needs a path") }
                 out = list[3].clone()
             }
-            let c = compile(file, true)
-            if encrypt { build_locked(c, out, o) } else { build(c, out, o) }
+            let m = compile(file, true, to, fast)
+            if encrypt { build_locked(m, out, o) } else { build(m, out, o) }
             print("built {out}{if encrypt { " (encrypted)" } else { "" }}")
         }
         "run" => {
             let dir = env("TEMP").unwrap_or(env("TMPDIR").unwrap_or("/tmp"))
             let exe = "{dir}/vow-{process_id()}{exe_suffix()}"
-            build(compile(file, true), exe, o)
+            build(compile(file, true, to, fast), exe, o)
             var cmd = [exe.clone()]
             for i in 2..list.len() { cmd.push(list[i].clone()) }
             let code = run_command(cmd)

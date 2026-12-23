@@ -3,7 +3,8 @@
 //! fail: must be rejected with the message on its first line.
 //! panic: must compile, then stop with the message on its first line.
 //! util/locked.vow: must only run with its password when built with --encrypt.
-//! Set VOW_EXE to test another build of the compiler.
+//! Set VOW_EXE to test another build of the compiler, and VOW_FLAGS to give it
+//! more options, such as `--llvm`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ fn files(dir: &str) -> Vec<PathBuf> {
 }
 
 fn vow(args: &[&str], input: &str) -> Output {
-    let mut c = Command::new(std::env::var("VOW_EXE").unwrap_or(env!("CARGO_BIN_EXE_vow").into())).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let flags = std::env::var("VOW_FLAGS").unwrap_or_default();
+    let mut c = Command::new(std::env::var("VOW_EXE").unwrap_or(env!("CARGO_BIN_EXE_vow").into())).args(flags.split_whitespace()).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
     c.wait_with_output().unwrap()
 }

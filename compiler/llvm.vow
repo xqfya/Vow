@@ -1,0 +1,2240 @@
+// Typed tree -> LLVM IR, for `--llvm`.
+//
+// This follows codegen.vow's plan: every owned value sits in memory that some
+// scope must free, moving a variable zeroes it, and freeing a zeroed value does
+// nothing. LLVM's own passes then turn that memory into registers.
+//
+// Numbers, booleans and C pointers are values. Everything else is handled by
+// address, and functions return it through a first parameter, `%ret`. Layouts
+// are computed here and match C's, because the runtime (src/runtime.h) and the
+// less common builtins are still compiled from C and linked in.
+
+import "codegen.vow"
+
+const LLVM_RUNTIME: String = embed("../src/llvm.h")
+
+const LLVM_PRELUDE: String = embed("../src/llvm.ll")
+const LLVM_KINDS: String = embed("../src/llvm_kinds.ll")
+
+record Target { triple: String, layout: String, windows: Bool }
+
+/// Targets whose layouts and calling conventions are known here.
+vow find_target(triple: String) -> Option<Target> {
+    let x86 = "p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+    let layout = when triple {
+        "x86_64-w64-windows-gnu" => "e-m:w-{x86}"
+        "x86_64-unknown-linux-gnu" => "e-m:e-{x86}"
+        "aarch64-unknown-linux-gnu" => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+        _ => return None
+    }
+    Some(Target { triple: triple.clone(), layout: layout, windows: triple.contains("windows") })
+}
+
+record Size { size: Int, align: Int }
+/// An address, and whether only values of its own type are ever kept there.
+/// That is not so inside a choice, or where a C pointer leads.
+record Loc { p: String, sure: Bool }
+
+/// A place whose indices are evaluated but whose bounds are not yet checked.
+choice Spot {
+    /// Already a value, or an address when it is not `is_plain`.
+    SpValue(String)
+    SpAt(Loc)
+    /// The type that holds the field, then the field.
+    SpField(Box<Spot>, Ty, Int)
+    /// The list or array, its type, the index, the source position.
+    SpIndex(Box<Spot>, Ty, String, String)
+    SpDeref(Box<Spot>)
+}
+
+/// What belongs to the LLVM function being written.
+record Body {
+    text: String
+    slots: String
+    scopes: List<Scope>
+    /// Locals below this id live outside the closure or loop body...
+    outside: Int
+    /// ...and these are the ones it uses. `%env` holds their addresses, after
+    /// `skip` other entries; or, with `offsets`, the variables themselves.
+    captured: List<Int>
+    skip: Int
+    offsets: List<Int>
+    by_value: Bool
+    ret: Ty
+}
+vow new_body(ret: Ty) -> Body {
+    Body { text: "", slots: "", scopes: [Scope { drops: [], loop_id: 0 }], outside: 0, captured: [], skip: 0, offsets: [], by_value: false, ret: ret.clone() }
+}
+
+record Ll {
+    /// Writes the builtins that are still C, and holds the checker.
+    cg: Gen
+    c_part: String
+    target: Target
+    /// Flags for floating-point arithmetic.
+    fast: String
+    consts: String
+    declares: String
+    out: String
+    kinds: String
+    b: Body
+    strings: Map<String, Int>
+    declared: Map<String, Bool>
+    sizes: Map<Ty, Size>
+    kind_ix: Map<String, Int>
+    helpers: Map<Helper, Bool>
+    queue: List<Helper>
+    f: Int
+    n: Int
+    /// Something this backend cannot do.
+    problem: String
+}
+
+record Module { ir: String, support: String, problem: String }
+
+vow generate_llvm(x: Input, c: take Checker, main: Option<Int>, target: Target, fast: Bool) -> Module {
+    var g = Ll {
+        cg: new_gen(c), c_part: "", target: target.clone(), fast: if fast { "reassoc nsz arcp contract " } else { "" },
+        consts: "", declares: "", out: "", kinds: "", b: new_body(prim("Unit")),
+        strings: new_map(), declared: new_map(), sizes: new_map(), kind_ix: new_map(), helpers: new_map(), queue: [], f: 0, n: 0, problem: ""
+    }
+    for i, f in x.fns { g.define_fn(x, i, f) }
+    when main {
+        Some(m) => g.define_main(x, x.fns[m])
+        None => {}
+    }
+    while true {
+        when g.queue.pop() {
+            Some(h) => g.define_helper(x, h.kind, h.ty)
+            None => break
+        }
+    }
+    let head = "target datalayout = \"{g.target.layout}\"\ntarget triple = \"{g.target.triple}\"\n"
+    let ir = [head, g.consts.clone(), LLVM_PRELUDE, g.declares.clone(), g.out.clone(), LLVM_KINDS, g.kinds.clone()].join("\n")
+    let c = finish_c(x, edit g.cg)
+    Module { ir: ir, support: "{c}\n{g.c_part}\n{LLVM_RUNTIME}", problem: g.problem.clone() }
+}
+
+// ---- writing instructions ----
+
+vow line(g: edit Ll, s: String) {
+    g.b.text += "  "
+    g.b.text += s
+    g.b.text.push('\n')
+}
+vow id(g: edit Ll) -> Int {
+    g.n += 1
+    g.n
+}
+/// Names the result of an instruction.
+vow reg(g: edit Ll, s: String) -> String {
+    let r = "%t{g.id()}"
+    g.line("{r} = {s}")
+    r
+}
+vow label(g: edit Ll, s: String) {
+    g.b.text += s
+    g.b.text += ":\n"
+}
+/// Ends the block by jumping, and starts another that nothing reaches yet.
+vow jump_to(g: edit Ll, s: String) {
+    g.line("br label %{s}")
+    g.cut()
+}
+/// Starts a block for code after a jump or return, which never runs.
+vow cut(g: edit Ll) {
+    let n = g.id()
+    g.label("cut{n}")
+}
+/// Continues in block `s`.
+vow fall(g: edit Ll, s: String) {
+    g.line("br label %{s}")
+    g.label(s)
+}
+/// Memory for one value, reserved once per call of the function.
+vow slot(g: edit Ll, x: Input, t: Ty) -> String {
+    let r = "%m{g.id()}"
+    g.reserve_slot(x, r, t)
+    r
+}
+vow reserve_slot(g: edit Ll, x: Input, name: String, t: Ty) {
+    let s = g.room(x, t)
+    g.raw_slot(name, s.size, s.align)
+}
+vow raw_slot(g: edit Ll, name: String, size: Int, align: Int) {
+    g.b.slots += "  {name} = alloca [{size} x i8], align {align}\n"
+}
+/// The address of some bytes ended by a zero.
+vow text(g: edit Ll, s: String) -> String {
+    when g.strings.get(s) { Some(i) => return "@s{i}", None => {} }
+    let i = g.strings.len()
+    g.strings.insert(s.clone(), i)
+    let hex = "0123456789ABCDEF"
+    var t = ""
+    for k in 0..s.len() {
+        let c = s[k]
+        if c >= 32 && c <= 126 && c != '"' && c != '\\' {
+            t.push(c)
+        } else {
+            t.push('\\')
+            t.push(hex[(c >> 4) as Int])
+            t.push(hex[(c & 15) as Int])
+        }
+    }
+    g.consts += "@s{i} = private unnamed_addr constant [{s.len() + 1} x i8] c\"{t}\\00\"\n"
+    "@s{i}"
+}
+vow where_(g: edit Ll, x: Input, s: Span) -> String {
+    let q = position(x.srcs[s.file], s.start)
+    g.text("{x.srcs[s.file].path}:{q.line}:{q.col}")
+}
+/// Calls a runtime function that never returns if `bad` holds.
+vow guard(g: edit Ll, bad: String, call: String) {
+    let n = g.id()
+    g.line("br i1 {bad}, label %bad{n}, label %ok{n}, !prof !0")
+    g.label("bad{n}")
+    g.line("call void {call}")
+    g.line("unreachable")
+    g.label("ok{n}")
+}
+vow bounds(g: edit Ll, i: String, n: String, loc: String) {
+    let bad = g.reg("icmp uge i64 {i}, {n}")
+    g.guard(bad, "@rt_oob(ptr {loc}, i64 {i}, i64 {n})")
+}
+
+// ---- types and layouts ----
+
+/// Whether values of this type fit in a register.
+vow is_plain(x: Input, t: Ty) -> Bool {
+    !(t.is("String") || is_owner(t.name) || is_fn(t.name) || array_len(t.name) > 0 || is_adt(x.p, t))
+}
+vow is_nothing(t: Ty) -> Bool { t.is("Unit") || t.is("Never") }
+/// The type of a plain value in memory.
+vow stored(t: Ty) -> String {
+    if t.is_int() { return "i{int_bits(t.name)}" }
+    if is_address(t) { return "ptr" }
+    when t.name { "Float" => "double", "F32" => "float", _ => "i8" }
+}
+/// The type of a plain value in a register.
+vow plain(t: Ty) -> String { if t.is("Bool") { "i1" } else { stored(t) } }
+
+vow round_up(n: Int, to: Int) -> Int { (n + to - 1) / to * to }
+
+vow room(g: edit Ll, x: Input, t: Ty) -> Size {
+    if t.is_int() { return Size { size: int_bits(t.name) / 8, align: int_bits(t.name) / 8 } }
+    if is_address(t) || t.is("Float") { return Size { size: 8, align: 8 } }
+    if t.is("F32") { return Size { size: 4, align: 4 } }
+    if t.is("String") || t.is("List") || is_fn(t.name) { return Size { size: 24, align: 8 } }
+    if is_owner(t.name) { return Size { size: if t.is("Task") { 16 } else { 8 }, align: 8 } }
+    if !is_adt(x.p, t) && array_len(t.name) == 0 { return Size { size: 1, align: 1 } }
+    when g.sizes.get(t) { Some(s) => return s, None => {} }
+    let s = if array_len(t.name) > 0 {
+        let e = g.room(x, t.args[0])
+        Size { size: e.size * array_len(t.name), align: e.align }
+    } else {
+        let a = adt(x.p, edit g.cg.c, t)
+        let is_enum = g.cg.c.adts[a].is_enum
+        var most = Size { size: 0, align: 1 }
+        for i in 0..g.cg.c.adts[a].variants.len() {
+            let v = g.struct_room(x, field_types(g.cg.c.adts[a], i))
+            most = Size { size: max(most.size, v.size), align: max(most.align, v.align) }
+        }
+        if is_enum {
+            let align = max(4, most.align)
+            Size { size: round_up(round_up(4, most.align) + round_up(most.size, most.align), align), align: align }
+        } else { most }
+    }
+    g.sizes.insert(t.clone(), s)
+    s
+}
+vow field_types(a: Adt, i: Int) -> List<Ty> { a.variants[i].fields.map(|f| f.ty.clone()) }
+/// The size of a C struct with these fields.
+vow struct_room(g: edit Ll, x: Input, ts: List<Ty>) -> Size {
+    var s = Size { size: 0, align: 1 }
+    for t in ts {
+        let f = g.room(x, t)
+        s = Size { size: round_up(s.size, f.align) + f.size, align: max(s.align, f.align) }
+    }
+    Size { size: round_up(s.size, s.align), align: s.align }
+}
+/// Where each field of a C struct starts.
+vow struct_offsets(g: edit Ll, x: Input, ts: List<Ty>) -> List<Int> {
+    var at = 0
+    var out: List<Int> = []
+    for t in ts {
+        let f = g.room(x, t)
+        at = round_up(at, f.align)
+        out.push(at)
+        at += f.size
+    }
+    out
+}
+/// Where field `j` of variant `i` starts inside a `t`.
+vow field_offset(g: edit Ll, x: Input, t: Ty, i: Int, j: Int) -> Int {
+    let a = adt(x.p, edit g.cg.c, t)
+    var base = 0
+    if g.cg.c.adts[a].is_enum {
+        var align = 1
+        for k in 0..g.cg.c.adts[a].variants.len() {
+            for f in field_types(g.cg.c.adts[a], k) { align = max(align, g.room(x, f).align) }
+        }
+        base = round_up(4, align)
+    }
+    let ts = field_types(g.cg.c.adts[a], i)
+    base + g.struct_offsets(x, ts)[j]
+}
+vow field_type(g: edit Ll, x: Input, t: Ty, i: Int, j: Int) -> Ty {
+    let a = adt(x.p, edit g.cg.c, t)
+    g.cg.c.adts[a].variants[i].fields[j].ty.clone()
+}
+vow is_choice(g: edit Ll, x: Input, t: Ty) -> Bool {
+    let a = adt(x.p, edit g.cg.c, t)
+    g.cg.c.adts[a].is_enum
+}
+vow copies(g: edit Ll, x: Input, t: Ty) -> Bool { is_copy(x.p, edit g.cg.c, t) }
+
+// ---- memory ----
+
+vow add_bytes(g: edit Ll, p: String, n: Int) -> String {
+    if n == 0 { p.clone() } else { g.reg("getelementptr inbounds i8, ptr {p}, i64 {n}") }
+}
+vow element(g: edit Ll, x: Input, p: String, i: String, t: Ty) -> String {
+    let size = g.room(x, t).size
+    if is_plain(x, t) { return g.reg("getelementptr inbounds {stored(t)}, ptr {p}, i64 {i}") }
+    g.reg("getelementptr inbounds [{size} x i8], ptr {p}, i64 {i}")
+}
+vow kind_of(g: edit Ll, t: Ty, sure: Bool) -> String {
+    if !sure { return "" }
+    let name = if is_address(t) { "C pointer" } else { t.name.clone() }
+    let i = when g.kind_ix.get(name) {
+        Some(i) => i
+        None => {
+            let i = g.kind_ix.len() * 2 + 20
+            g.kind_ix.insert(name.clone(), i)
+            g.kinds += "!{i} = !\{!\"{name}\", !1, i64 0\}\n!{i + 1} = !\{!{i}, !{i}, i64 0\}\n"
+            i
+        }
+    }
+    ", !tbaa !{i + 1}"
+}
+/// Reads a plain value.
+vow load(g: edit Ll, t: Ty, a: Loc) -> String {
+    if is_nothing(t) { return "0" }
+    let kind = g.kind_of(t, a.sure)
+    let r = g.reg("load {stored(t)}, ptr {a.p}{kind}")
+    if t.is("Bool") { g.reg("trunc i8 {r} to i1") } else { r }
+}
+vow store(g: edit Ll, t: Ty, v: String, a: Loc) {
+    let kind = g.kind_of(t, a.sure)
+    let w = if t.is("Bool") { g.reg("zext i1 {v} to i8") } else { v.clone() }
+    g.line("store {stored(t)} {w}, ptr {a.p}{kind}")
+}
+/// Copies `v`, a plain value or the address of another, to `a`.
+vow put_at(g: edit Ll, x: Input, t: Ty, v: String, a: Loc) {
+    if is_plain(x, t) {
+        g.store(t, v, a)
+        return
+    }
+    let s = g.room(x, t)
+    g.line("call void @llvm.memcpy.p0.p0.i64(ptr align {s.align} {a.p}, ptr align {s.align} {v}, i64 {s.size}, i1 false)")
+}
+vow sure(p: String) -> Loc { Loc { p: p.clone(), sure: true } }
+vow unsure(p: String) -> Loc { Loc { p: p.clone(), sure: false } }
+vow zero(g: edit Ll, x: Input, t: Ty, p: String) {
+    let s = g.room(x, t)
+    g.line("call void @llvm.memset.p0.i64(ptr align {s.align} {p}, i8 0, i64 {s.size}, i1 false)")
+}
+/// The pointer inside a list, string, box or other owner.
+vow inner(g: edit Ll, p: String) -> String { g.reg("load ptr, ptr {p}, !tbaa !10") }
+vow count(g: edit Ll, p: String) -> String {
+    let q = g.add_bytes(p, 8)
+    g.reg("load i64, ptr {q}, !tbaa !11")
+}
+vow set_inner(g: edit Ll, p: String, v: String) { g.line("store ptr {v}, ptr {p}, !tbaa !10") }
+/// Sets the length (`at` 8) or room (`at` 16) of a list or string.
+vow set_count(g: edit Ll, p: String, at: Int, v: String) {
+    let q = g.add_bytes(p, at)
+    g.line("store i64 {v}, ptr {q}, !tbaa !11")
+}
+/// Text that lives in the program itself.
+vow literal(g: edit Ll, x: Input, s: String) -> String {
+    let r = g.slot(x, prim("String"))
+    let p = g.text(s)
+    g.set_inner(r, p)
+    g.set_count(r, 8, "{s.len()}")
+    g.set_count(r, 16, "0")
+    r
+}
+vow append(g: edit Ll, to: String, s: String) {
+    if s == "" { return }
+    let p = g.text(s)
+    g.line("call void @rt_put(ptr {to}, ptr {p}, i64 {s.len()})")
+}
+
+// ---- scopes ----
+
+vow own_it(g: edit Ll, x: Input, name: String, t: Ty) {
+    if g.copies(x, t) { return }
+    let last = g.b.scopes.len() - 1
+    g.b.scopes[last].drops.push(Drop { name: name.clone(), ty: t.clone() })
+}
+vow consume(g: edit Ll, name: String) {
+    for s in edit g.b.scopes {
+        var i = 0
+        while i < s.drops.len() {
+            if s.drops[i].name == name { s.drops.remove(i) } else { i += 1 }
+        }
+    }
+}
+vow open(g: edit Ll) { g.b.scopes.push(Scope { drops: [], loop_id: 0 }) }
+vow close(g: edit Ll, x: Input) {
+    let last = g.b.scopes.len() - 1
+    g.leave(x, last)
+    g.b.scopes.pop()
+}
+vow leave(g: edit Ll, x: Input, depth: Int) {
+    var i = g.b.scopes.len()
+    while i > depth {
+        i -= 1
+        var j = g.b.scopes[i].drops.len()
+        while j > 0 {
+            j -= 1
+            let d = g.b.scopes[i].drops[j].clone()
+            g.drop_at(x, d.ty, d.name)
+        }
+    }
+}
+/// Copies a value into memory owned by this scope. A plain value stays as it is.
+vow temp(g: edit Ll, x: Input, t: Ty, v: String) -> String {
+    if is_plain(x, t) { return v.clone() }
+    let r = g.slot(x, t)
+    g.put_at(x, t, v, sure(r))
+    g.own_it(x, r, t)
+    r
+}
+
+// ---- per-type helpers ----
+
+vow helper(g: edit Ll, k: String, t: Ty) -> String {
+    let h = Helper { kind: k.clone(), ty: t.clone() }
+    if !t.is("String") && !g.helpers.contains(h) {
+        g.queue.push(h.clone())
+        g.helpers.insert(h, true)
+    }
+    "@\"{k}${mangle(t)}\""
+}
+vow drop_at(g: edit Ll, x: Input, t: Ty, p: String) {
+    if g.copies(x, t) { return }
+    let h = g.helper("drop", t)
+    g.line("call void {h}(ptr {p})")
+}
+/// Whether the values at two addresses are equal.
+vow equal(g: edit Ll, x: Input, t: Ty, a: Loc, b: Loc) -> String {
+    if is_plain(x, t) {
+        let l = g.load(t, a)
+        let r = g.load(t, b)
+        return g.compare(Eq, t, l, r)
+    }
+    let h = g.helper("eq", t)
+    g.reg("call i1 {h}(ptr {a.p}, ptr {b.p})")
+}
+vow compare(g: edit Ll, op: Op, t: Ty, a: String, b: String) -> String {
+    if t.is_float() {
+        let c = when op { Eq => "oeq", Ne => "une", Lt => "olt", Le => "ole", Gt => "ogt", _ => "oge" }
+        return g.reg("fcmp {c} {plain(t)} {a}, {b}")
+    }
+    let s = if t.is_int() && is_signed(t.name) { "s" } else { "u" }
+    let c = when op { Eq => "eq", Ne => "ne", Lt => "{s}lt", Le => "{s}le", Gt => "{s}gt", _ => "{s}ge" }
+    g.reg("icmp {c} {plain(t)} {a}, {b}")
+}
+/// Applies helper `k` to what is at `a`; `b` is the other operand of `eq` and
+/// the destination of `clone`.
+vow apply(g: edit Ll, x: Input, k: String, t: Ty, a: Loc, b: Loc) {
+    when k {
+        "drop" => g.drop_at(x, t, a.p)
+        "clone" => {
+            if !g.copies(x, t) {
+                let h = g.helper(k, t)
+                g.line("call void {h}(ptr {b.p}, ptr {a.p})")
+            } else {
+                let v = if is_plain(x, t) { g.load(t, a) } else { a.p.clone() }
+                g.put_at(x, t, v, b)
+            }
+        }
+        "eq" => {
+            let r = g.equal(x, t, a, b)
+            g.need(r)
+        }
+        "show" => {
+            let h = g.helper(k, t)
+            g.line("call void {h}(ptr %o, ptr {a.p})")
+        }
+        _ => {
+            let h = g.helper(k, t)
+            let old = g.reg("load i64, ptr %state")
+            let new = g.reg("call i64 {h}(i64 {old}, ptr {a.p})")
+            g.line("store i64 {new}, ptr %state")
+        }
+    }
+}
+/// In an `eq` helper: gives up unless `ok` holds.
+vow need(g: edit Ll, ok: String) {
+    let n = g.id()
+    g.line("br i1 {ok}, label %same{n}, label %differ")
+    g.label("same{n}")
+}
+/// Adds a number to the hash so far.
+vow mix(g: edit Ll, v: String) {
+    let old = g.reg("load i64, ptr %state")
+    let new = g.reg("call i64 @hash_mix(i64 {old}, i64 {v})")
+    g.line("store i64 {new}, ptr %state")
+}
+
+record Each { id: Int, i: String }
+/// A loop from 0 up to `n`, to be ended with `each_end`.
+vow each_start(g: edit Ll, n: String) -> Each {
+    let k = g.id()
+    g.b.slots += "  %i{k} = alloca i64\n"
+    g.line("store i64 0, ptr %i{k}")
+    g.fall("head{k}")
+    let i = g.reg("load i64, ptr %i{k}")
+    let more = g.reg("icmp slt i64 {i}, {n}")
+    g.line("br i1 {more}, label %each{k}, label %end{k}")
+    g.label("each{k}")
+    Each { id: k, i: i }
+}
+vow each_end(g: edit Ll, e: Each) {
+    let j = g.reg("add nuw nsw i64 {e.i}, 1")
+    g.line("store i64 {j}, ptr %i{e.id}")
+    g.line("br label %head{e.id}")
+    g.label("end{e.id}")
+}
+
+vow define_helper(g: edit Ll, x: Input, k: String, t: Ty) {
+    g.b = new_body(prim("Unit"))
+    let a = sure("%a")
+    let b = sure("%b")
+    if k == "hash" { g.raw_slot("%state", 8, 8) }
+    if k == "hash" { g.line("store i64 %h, ptr %state") }
+    if t.is("List") {
+        g.list_helper(x, k, t.args[0])
+    } else if array_len(t.name) > 0 {
+        g.many(x, k, t.args[0], "%a", "%b", "{array_len(t.name)}")
+    } else if t.is("Box") {
+        let e = t.args[0].clone()
+        let p = g.inner("%a")
+        when k {
+            "drop" => {
+                let none = g.reg("icmp eq ptr {p}, null")
+                g.line("br i1 {none}, label %gone, label %there")
+                g.label("gone")
+                g.line("ret void")
+                g.label("there")
+                g.apply(x, k, e, sure(p), a)
+                g.line("call void @rt_free(ptr {p})")
+            }
+            "clone" => {
+                let q = g.reg("call ptr @rt_alloc(i64 {g.room(x, e).size})")
+                g.apply(x, k, e, sure(p), sure(q))
+                g.set_inner("%b", q)
+            }
+            "eq" => {
+                let q = g.inner("%b")
+                g.apply(x, k, e, sure(p), sure(q))
+            }
+            _ => g.apply(x, k, e, sure(p), a)
+        }
+    } else if is_owner(t.name) {
+        g.shared_helper(x, k, t)
+    } else if is_fn(t.name) {
+        let code = g.reg("load ptr, ptr %a")
+        let ep = g.add_bytes("%a", 8)
+        let env = g.reg("load ptr, ptr {ep}")
+        when k {
+            "drop" => {
+                let dp = g.add_bytes("%a", 16)
+                let d = g.reg("load ptr, ptr {dp}")
+                let none = g.reg("icmp eq ptr {d}, null")
+                g.line("br i1 {none}, label %gone, label %there")
+                g.label("there")
+                g.line("call void {d}(ptr {env})")
+                g.line("br label %gone")
+                g.label("gone")
+            }
+            "eq" => {
+                let c2 = g.reg("load ptr, ptr %b")
+                let e2p = g.add_bytes("%b", 8)
+                let e2 = g.reg("load ptr, ptr {e2p}")
+                let r1 = g.reg("icmp eq ptr {code}, {c2}")
+                g.need(r1)
+                let r2 = g.reg("icmp eq ptr {env}, {e2}")
+                g.need(r2)
+            }
+            "show" => g.append("%o", "vow")
+            _ => for p in [code, env] {
+                let v = g.reg("ptrtoint ptr {p} to i64")
+                g.mix(v)
+            }
+        }
+    } else if is_adt(x.p, t) {
+        g.adt_helper(x, k, t)
+    } else {
+        g.plain_helper(k, t)
+    }
+    let name = "@\"{k}${mangle(t)}\""
+    let sig = when k {
+        "drop" => {
+            g.line("ret void")
+            "void {name}(ptr %a)"
+        }
+        "clone" => {
+            g.line("ret void")
+            "void {name}(ptr noalias %b, ptr %a)"
+        }
+        "eq" => {
+            g.line("ret i1 true")
+            g.label("differ")
+            g.line("ret i1 false")
+            "i1 {name}(ptr %a, ptr %b)"
+        }
+        "show" => {
+            g.line("ret void")
+            "void {name}(ptr %o, ptr %a)"
+        }
+        _ => {
+            let r = g.reg("load i64, ptr %state")
+            g.line("ret i64 {r}")
+            "i64 {name}(i64 %h, ptr %a)"
+        }
+    }
+    g.finish_fn(sig, "#0")
+}
+/// Applies a helper to `n` elements from `p` on; `q` is as in `apply`.
+vow many(g: edit Ll, x: Input, k: String, e: Ty, p: String, q: String, n: String) {
+    if k == "drop" && g.copies(x, e) { return }
+    if k == "show" { g.append("%o", "[") }
+    let l = g.each_start(n)
+    if k == "show" {
+        let first = g.reg("icmp eq i64 {l.i}, 0")
+        g.line("br i1 {first}, label %item{l.id}, label %comma{l.id}")
+        g.label("comma{l.id}")
+        g.append("%o", ", ")
+        g.fall("item{l.id}")
+    }
+    let a = g.element(x, p, l.i, e)
+    let b = if k == "eq" || k == "clone" { g.element(x, q, l.i, e) } else { a.clone() }
+    g.apply(x, k, e, sure(a), sure(b))
+    g.each_end(l)
+    if k == "show" { g.append("%o", "]") }
+}
+vow list_helper(g: edit Ll, x: Input, k: String, e: Ty) {
+    let p = g.inner("%a")
+    let n = g.count("%a")
+    when k {
+        "drop" => {
+            g.many(x, k, e, p, "", n)
+            g.line("call void @rt_free(ptr {p})")
+        }
+        "clone" => {
+            let empty = g.reg("icmp eq i64 {n}, 0")
+            g.line("br i1 {empty}, label %empty, label %full")
+            g.label("empty")
+            g.line("call void @llvm.memset.p0.i64(ptr align 8 %b, i8 0, i64 24, i1 false)")
+            g.line("ret void")
+            g.label("full")
+            let size = g.reg("mul i64 {n}, {g.room(x, e).size}")
+            let q = g.reg("call ptr @rt_alloc(i64 {size})")
+            if g.copies(x, e) {
+                g.line("call void @llvm.memcpy.p0.p0.i64(ptr {q}, ptr {p}, i64 {size}, i1 false)")
+            } else {
+                g.many(x, k, e, p, q, n)
+            }
+            g.set_inner("%b", q)
+            g.set_count("%b", 8, n)
+            g.set_count("%b", 16, n)
+        }
+        "eq" => {
+            let m = g.count("%b")
+            let ok = g.reg("icmp eq i64 {n}, {m}")
+            g.need(ok)
+            let q = g.inner("%b")
+            g.many(x, k, e, p, q, n)
+        }
+        _ => {
+            g.many(x, k, e, p, "", n)
+            if k == "hash" { g.mix(n) }
+        }
+    }
+}
+/// Tasks, channels and handles.
+vow shared_helper(g: edit Ll, x: Input, k: String, t: Ty) {
+    let p = g.inner("%a")
+    when k {
+        "drop" => {
+            if t.is("Handle") {
+                g.line("call void @rt_shared_drop(ptr {p})")
+                return
+            }
+            let e = t.args[0].clone()
+            let none = g.reg("icmp eq ptr {p}, null")
+            g.line("br i1 {none}, label %gone, label %there")
+            g.label("gone")
+            g.line("ret void")
+            g.label("there")
+            if t.is("Task") {
+                let tp = g.add_bytes("%a", 8)
+                let id = g.reg("load i64, ptr {tp}")
+                g.line("call void @rt_join(i64 {id})")
+                g.drop_at(x, e, p)
+                g.line("call void @rt_free(ptr {p})")
+                return
+            }
+            let last = g.reg("call i32 @rt_chan_release(ptr {p})")
+            let more = g.reg("icmp eq i32 {last}, 0")
+            g.line("br i1 {more}, label %gone, label %next")
+            g.label("next")
+            let v = g.slot(x, e)
+            let got = g.reg("call i32 @rt_chan_take(ptr {p}, ptr {v})")
+            let any = g.reg("icmp ne i32 {got}, 0")
+            g.line("br i1 {any}, label %left, label %empty")
+            g.label("left")
+            g.drop_at(x, e, v)
+            g.line("br label %next")
+            g.label("empty")
+            g.line("call void @rt_chan_free(ptr {p})")
+        }
+        "clone" => {
+            if t.is("Handle") {
+                g.reg("atomicrmw add ptr {p}, i64 1 seq_cst")
+            } else {
+                g.line("call void @rt_chan_retain(ptr {p})")
+            }
+            g.set_inner("%b", p)
+        }
+        "eq" => {
+            let q = g.inner("%b")
+            let ok = g.reg("icmp eq ptr {p}, {q}")
+            g.need(ok)
+        }
+        "show" => g.append("%o", t.name)
+        _ => {
+            let v = g.reg("ptrtoint ptr {p} to i64")
+            g.mix(v)
+        }
+    }
+}
+vow adt_helper(g: edit Ll, x: Input, k: String, t: Ty) {
+    let i = adt(x.p, edit g.cg.c, t)
+    let a = g.cg.c.adts[i].clone()
+    var tag = ""
+    if a.is_enum {
+        tag = g.reg("load i32, ptr %a")
+        if k == "eq" {
+            let other = g.reg("load i32, ptr %b")
+            let ok = g.reg("icmp eq i32 {tag}, {other}")
+            g.need(ok)
+        }
+        if k == "hash" {
+            let v = g.reg("sext i32 {tag} to i64")
+            g.mix(v)
+        }
+        if k == "clone" { g.line("store i32 {tag}, ptr %b") }
+        var cases = ""
+        for i in 0..a.variants.len() { cases += "i32 {i}, label %case{i} " }
+        g.line("switch i32 {tag}, label %done [ {cases}]")
+    }
+    for i, v in a.variants {
+        if a.is_enum { g.label("case{i}") }
+        let n = v.fields.len()
+        if k == "show" { g.append("%o", "{v.name}{if n == 0 { "" } else if a.is_enum { "(" } else { " \{ " }}") }
+        for j, f in v.fields {
+            if k == "show" { g.append("%o", "{if j > 0 { ", " } else { "" }}{if a.is_enum { "" } else { "{f.name}: " }}") }
+            if k == "drop" && g.copies(x, f.ty) { continue }
+            let at = g.field_offset(x, t, i, j)
+            let p = g.add_bytes("%a", at)
+            let q = if k == "eq" || k == "clone" { g.add_bytes("%b", at) } else { p.clone() }
+            g.apply(x, k, f.ty, Loc { p: p, sure: !a.is_enum }, Loc { p: q, sure: !a.is_enum })
+        }
+        if k == "show" && n > 0 { g.append("%o", if a.is_enum { ")" } else { " \}" }) }
+        if a.is_enum { g.line("br label %done") }
+    }
+    if a.is_enum { g.label("done") }
+}
+vow plain_helper(g: edit Ll, k: String, t: Ty) {
+    let v = g.load(t, unsure("%a"))
+    if k == "show" {
+        if t.is_int() {
+            let s = is_signed(t.name)
+            let w = g.widen(v, t)
+            g.line("call void @rt_show_{if s { "i" } else { "u" }}(ptr %o, i64 {w})")
+        } else if t.is("Float") {
+            g.line("call void @rt_show_f(ptr %o, double {v})")
+        } else if t.is("F32") {
+            g.line("call void @rt_show_f32(ptr %o, float {v})")
+        } else if is_address(t) {
+            g.line("call void @rt_show_p(ptr %o, ptr {v})")
+        } else if t.is("Bool") {
+            g.line("br i1 {v}, label %yes, label %no")
+            g.label("yes")
+            g.append("%o", "true")
+            g.line("ret void")
+            g.label("no")
+            g.append("%o", "false")
+        } else {
+            g.append("%o", "()")
+        }
+        return
+    }
+    if k != "hash" { return }
+    let w = if t.is_float() {
+        let d = if t.is("F32") { g.reg("fpext float {v} to double") } else { v }
+        let none = g.reg("fcmp oeq double {d}, 0.0")
+        let e = g.reg("select i1 {none}, double 0.0, double {d}")
+        g.reg("bitcast double {e} to i64")
+    } else if is_address(t) {
+        g.reg("ptrtoint ptr {v} to i64")
+    } else if t.is("Bool") {
+        g.reg("zext i1 {v} to i64")
+    } else if t.is_int() { g.widen(v, t) } else { "0" }
+    g.mix(w)
+}
+/// An integer as an `i64`.
+vow widen(g: edit Ll, v: String, t: Ty) -> String {
+    if int_bits(t.name) == 64 { return v.clone() }
+    g.reg("{if is_signed(t.name) { "sext" } else { "zext" }} {plain(t)} {v} to i64")
+}
+
+// ---- functions ----
+
+vow finish_fn(g: edit Ll, sig: String, attributes: String) {
+    g.out += "define internal {sig} {attributes} \{\nentry:\n{g.b.slots}{g.b.text}\}\n"
+}
+/// What a function gives back: a plain value, or nothing if it uses `%ret`.
+vow returned(x: Input, t: Ty) -> String { if is_nothing(t) || !is_plain(x, t) { "void" } else { plain(t) } }
+
+vow vow_name(x: Input, i: Int) -> String { "@\"vow.{x.fns[i].cname}\"" }
+/// The parameters of a function, starting with where its result goes.
+vow signature_of(g: edit Ll, x: Input, f: TFn, ret: Ty) -> List<String> {
+    var ps: List<String> = []
+    if !is_plain(x, ret) { ps.push("ptr noalias %ret") }
+    for q in f.params { ps.push(g.param(x, f.locals[q], "%x{q}")) }
+    ps
+}
+vow param(g: edit Ll, x: Input, l: Local, name: String) -> String {
+    let size = g.room(x, l.ty).size
+    when l.kind {
+        Owned => if is_plain(x, l.ty) { "{plain(l.ty)} {name}v" } else { "ptr {name}" }
+        Ref => "ptr readonly dereferenceable({size}) {name}"
+        RefMut => "ptr noalias dereferenceable({size}) {name}"
+    }
+}
+/// Gives plain parameters an address, and makes the function own the others.
+vow take_params(g: edit Ll, x: Input, f: TFn, ps: List<Int>) {
+    for q in ps {
+        let l = f.locals[q].clone()
+        if l.kind != Owned { continue }
+        if is_plain(x, l.ty) {
+            g.reserve_slot(x, "%x{q}", l.ty)
+            g.store(l.ty, "%x{q}v", sure("%x{q}"))
+        } else { g.own_it(x, "%x{q}", l.ty) }
+    }
+}
+/// Returns `v`, after everything else was freed.
+vow give(g: edit Ll, x: Input, t: Ty, v: String) {
+    if is_nothing(t) {
+        g.line("ret void")
+    } else if is_plain(x, t) {
+        g.line("ret {plain(t)} {v}")
+    } else {
+        g.put_at(x, t, v, sure("%ret"))
+        g.line("ret void")
+    }
+}
+
+vow define_fn(g: edit Ll, x: Input, i: Int, f: TFn) {
+    g.f = i
+    g.b = new_body(f.ret)
+    let name = vow_name(x, i)
+    let ps = g.signature_of(x, f, f.ret).join(", ")
+    let ret = returned(x, f.ret)
+    when x.p.fns[f.decl].kind {
+        Extern => {
+            // A call with extra arguments goes straight to C.
+            if x.p.fns[f.decl].variadic { return }
+            var vals: List<String> = []
+            for q in f.params { vals.push(if is_plain(x, f.locals[q].ty) { "%x{q}v" } else { "%x{q}" }) }
+            let v = g.call_c(x, g.c_symbol(x, f), f.params.map(|q| f.locals[q].ty.clone()), f.params.len(), vals, f.ret)
+            g.give(x, f.ret, v)
+            g.finish_fn("{ret} {name}({ps})", "#3")
+            return
+        }
+        Builtin => {
+            g.define_builtin(x, i, f, x.p.fns[f.decl].name)
+            g.finish_fn("{ret} {name}({ps})", "#3")
+            return
+        }
+        _ => {}
+    }
+    g.take_params(x, f, f.params)
+    for e in f.requires_ { g.contract(x, e, "a `expects` condition was not met by the caller") }
+    when f.body {
+        Some(body) => {
+            let v = g.val(x, body)
+            if body.ty.is("Never") {
+                g.line("unreachable")
+            } else {
+                g.consume(v)
+                g.leave(x, 0)
+                g.give(x, f.ret, v)
+            }
+        }
+        None => g.line("unreachable")
+    }
+    if f.ensures_.len() == 0 {
+        g.finish_fn("{ret} {name}({ps})", "#0")
+        return
+    }
+    let inner_name = "@\"vow.{f.cname}.body\""
+    g.finish_fn("{ret} {inner_name}({ps})", "#0")
+    // Runs the function, then checks what it promised.
+    g.b = new_body(f.ret)
+    for q in f.params {
+        if f.locals[q].kind == Owned && is_plain(x, f.locals[q].ty) {
+            g.reserve_slot(x, "%x{q}", f.locals[q].ty)
+            g.store(f.locals[q].ty, "%x{q}v", sure("%x{q}"))
+        }
+    }
+    let r = f.result_
+    var args: List<String> = []
+    if !is_plain(x, f.ret) { args.push("ptr %ret") }
+    for q in f.params {
+        args.push(if f.locals[q].kind == Owned && is_plain(x, f.locals[q].ty) { "{plain(f.locals[q].ty)} %x{q}v" } else { "ptr %x{q}" })
+    }
+    let call = "call {ret} {inner_name}({args.join(", ")})"
+    var v = "%ret"
+    if ret == "void" {
+        g.line(call)
+        g.line("%x{r} = getelementptr i8, ptr {if is_plain(x, f.ret) { "null" } else { "%ret" }}, i64 0")
+    } else {
+        v = g.reg(call)
+        g.reserve_slot(x, "%x{r}", f.ret)
+        g.store(f.ret, v, sure("%x{r}"))
+    }
+    for e in f.ensures_ { g.contract(x, e, "a `promises` condition was broken") }
+    if ret == "void" { g.line("ret void") } else { g.line("ret {ret} {v}") }
+    g.finish_fn("{ret} {name}({ps})", "#0")
+}
+vow contract(g: edit Ll, x: Input, e: TExpr, msg: String) {
+    g.open()
+    let v = g.val(x, e)
+    let bad = g.reg("xor i1 {v}, true")
+    let loc = g.where_(x, e.span)
+    let m = g.text(msg)
+    g.guard(bad, "@rt_panic(ptr {loc}, ptr {m})")
+    g.close(x)
+}
+vow define_main(g: edit Ll, x: Input, f: TFn) {
+    g.b = new_body(prim("Unit"))
+    if f.ret.is("Unit") {
+        g.line("call void @\"vow.{f.cname}\"()")
+        g.line("ret i32 0")
+    } else {
+        let r = g.slot(x, f.ret)
+        g.line("call void @\"vow.{f.cname}\"(ptr {r})")
+        let tag = g.reg("load i32, ptr {r}")
+        let bad = g.reg("icmp eq i32 {tag}, 1")
+        g.line("br i1 {bad}, label %failed, label %fine")
+        g.label("failed")
+        let p = g.add_bytes(r, g.field_offset(x, f.ret, 1, 0))
+        g.line("call void @rt_failed(ptr {p})")
+        g.drop_at(x, f.ret, r)
+        g.line("ret i32 1")
+        g.label("fine")
+        g.line("ret i32 0")
+    }
+    g.out += "define i32 @vow_main() #0 \{\nentry:\n{g.b.slots}{g.b.text}\}\n"
+}
+
+// ---- builtins ----
+
+vow define_builtin(g: edit Ll, x: Input, i: Int, f: TFn, name: String) {
+    let t = if f.targs.len() > 0 { f.targs[0].clone() } else { prim("Unit") }
+    let size = g.room(x, t).size
+    let on_list = f.params.len() > 0 && f.locals[f.params[0]].ty.is("List")
+    when name {
+        "clone" => {
+            if is_plain(x, t) {
+                g.give(x, t, "%x0v")
+            } else {
+                g.apply(x, "clone", t, sure("%x0"), sure("%ret"))
+                g.line("ret void")
+            }
+        }
+        "hash" => {
+            if is_plain(x, t) {
+                g.reserve_slot(x, "%x0", t)
+                g.store(t, "%x0v", sure("%x0"))
+            }
+            let h = g.helper("hash", t)
+            let r = g.reg("call i64 {h}(i64 1374486283, ptr %x0)")
+            g.line("ret i64 {r}")
+        }
+        "replace" => {
+            if is_plain(x, t) {
+                let old = g.load(t, unsure("%x0"))
+                g.store(t, "%x1v", unsure("%x0"))
+                g.give(x, t, old)
+            } else {
+                g.put_at(x, t, "%x0", sure("%ret"))
+                g.put_at(x, t, "%x1", sure("%x0"))
+                g.line("ret void")
+            }
+        }
+        "box" => {
+            let p = g.reg("call ptr @rt_alloc(i64 {size})")
+            g.put_at(x, t, if is_plain(x, t) { "%x0v" } else { "%x0" }, sure(p))
+            g.set_inner("%ret", p)
+            g.line("ret void")
+        }
+        "unbox" => {
+            let p = g.inner("%x0")
+            var v = ""
+            if is_plain(x, t) { v = g.load(t, sure(p)) } else { g.put_at(x, t, p, sure("%ret")) }
+            g.line("call void @rt_free(ptr {p})")
+            if v == "" { g.line("ret void") } else { g.give(x, t, v) }
+        }
+        "sqrt" => g.math("sqrt", "double %x0v")
+        "floor" => g.math("floor", "double %x0v")
+        "sin" => g.math("sin", "double %x0v")
+        "cos" => g.math("cos", "double %x0v")
+        "pow" => g.math("pow", "double %x0v, double %x1v")
+        "remainder" => {
+            let r = g.reg("frem double %x0v, %x1v")
+            g.line("ret double {r}")
+        }
+        "to_single" => {
+            let s = g.reg("fptrunc double %x0v to float")
+            let r = g.reg("fpext float {s} to double")
+            g.line("ret double {r}")
+        }
+        "bits_float" => {
+            let r = g.reg("bitcast i64 %x0v to double")
+            g.line("ret double {r}")
+        }
+        "len" => {
+            let n = g.count("%x0")
+            g.line("ret i64 {n}")
+        }
+        "byte_at" => {
+            let n = g.count("%x0")
+            let loc = g.text(name)
+            g.bounds("%x1v", n, loc)
+            let p = g.inner("%x0")
+            let q = g.element(x, p, "%x1v", prim("U8"))
+            let v = g.load(prim("U8"), sure(q))
+            g.line("ret i8 {v}")
+        }
+        "push" => {
+            let e = if on_list { t } else { prim("U8") }
+            let n = g.count("%x0")
+            let cp = g.add_bytes("%x0", 16)
+            let cap = g.reg("load i64, ptr {cp}, !tbaa !11")
+            let full = g.reg("icmp sge i64 {n}, {cap}")
+            g.line("br i1 {full}, label %grow, label %fits, !prof !0")
+            g.label("grow")
+            g.line(if on_list { "call void @rt_grow(ptr %x0, i64 {size})" } else { "call void @rt_str_reserve(ptr %x0)" })
+            g.line("br label %fits")
+            g.label("fits")
+            let p = g.inner("%x0")
+            let q = g.element(x, p, n, e)
+            g.put_at(x, e, if is_plain(x, e) { "%x1v" } else { "%x1" }, sure(q))
+            let m = g.reg("add nuw nsw i64 {n}, 1")
+            g.set_count("%x0", 8, m)
+            g.line("ret void")
+        }
+        "take_last" => {
+            let n = g.count("%x0")
+            let none = g.reg("icmp eq i64 {n}, 0")
+            let loc = g.text(name)
+            g.guard(none, "@rt_oob(ptr {loc}, i64 -1, i64 0)")
+            let m = g.reg("sub nuw nsw i64 {n}, 1")
+            g.set_count("%x0", 8, m)
+            let p = g.inner("%x0")
+            let q = g.element(x, p, m, t)
+            let v = if is_plain(x, t) { g.load(t, sure(q)) } else { q }
+            g.give(x, t, v)
+        }
+        "swap" => {
+            let n = g.count("%x0")
+            let loc = g.text(name)
+            g.bounds("%x1v", n, loc)
+            g.bounds("%x2v", n, loc)
+            let p = g.inner("%x0")
+            let a = g.element(x, p, "%x1v", t)
+            let b = g.element(x, p, "%x2v", t)
+            if is_plain(x, t) {
+                let v = g.load(t, sure(a))
+                let w = g.load(t, sure(b))
+                g.store(t, w, sure(a))
+                g.store(t, v, sure(b))
+            } else {
+                let m = g.slot(x, t)
+                g.put_at(x, t, a, sure(m))
+                // Not `memcpy`: both may be the same element.
+                g.line("call void @llvm.memmove.p0.p0.i64(ptr {a}, ptr {b}, i64 {size}, i1 false)")
+                g.declare("llvm.memmove.p0.p0.i64", "void", "ptr, ptr, i64, i1")
+                g.put_at(x, t, m, sure(b))
+            }
+            g.line("ret void")
+        }
+        "reserve" => {
+            g.line("call void @rt_reserve(ptr %x0, i64 %x1v, i64 {size})")
+            g.line("ret void")
+        }
+        "null" => g.line("ret ptr null")
+        "null_mut" => g.line("ret ptr null")
+        "is_null" => {
+            let r = g.reg("icmp eq ptr %x0v, null")
+            g.line("ret i1 {r}")
+        }
+        "pointer_to" => g.line("ret ptr %x0")
+        "data" => {
+            let p = g.inner("%x0")
+            g.line("ret ptr {p}")
+        }
+        "data_mut" => {
+            let p = g.inner("%x0")
+            g.line("ret ptr {p}")
+        }
+        "offset" => {
+            let ty = if is_plain(x, t) { stored(t) } else { "[{size} x i8]" }
+            let r = g.reg("getelementptr inbounds {ty}, ptr %x0v, i64 %x1v")
+            g.line("ret ptr {r}")
+        }
+        "size_of" => g.line("ret i64 {size}")
+        "align_of" => g.line("ret i64 {g.room(x, t).align}")
+        "pointer" => {
+            let s = g.inner("%x0")
+            let p = g.add_bytes(s, 8)
+            let r = g.reg("load ptr, ptr {p}")
+            g.line("ret ptr {r}")
+        }
+        "as_function" => g.line("ret ptr %x0v")
+        _ => g.c_builtin(x, i, f)
+    }
+}
+vow math(g: edit Ll, name: String, args: String) {
+    let r = g.reg("call {g.fast}double @llvm.{name}.f64({args})")
+    g.line("ret double {r}")
+}
+/// Runs the C version of a builtin, passing everything by address.
+vow c_builtin(g: edit Ll, x: Input, i: Int, f: TFn) {
+    gen_fn(x, edit g.cg, i, f)
+    let ct = c_type(x, edit g.cg, f.ret)
+    var ps = ["{ct} *r"]
+    var given: List<String> = []
+    let r = if is_plain(x, f.ret) { g.slot(x, f.ret) } else { "%ret" }
+    var args = ["ptr {r}"]
+    var types = ["ptr"]
+    for q in f.params {
+        let l = f.locals[q].clone()
+        ps.push("{c_type(x, edit g.cg, l.ty)} *x{q}")
+        given.push(if l.kind == Owned { "*x{q}" } else { "x{q}" })
+        if l.kind == Owned && is_plain(x, l.ty) {
+            g.reserve_slot(x, "%x{q}", l.ty)
+            g.store(l.ty, "%x{q}v", unsure("%x{q}"))
+        }
+        args.push("ptr %x{q}")
+        types.push("ptr")
+    }
+    let name = "x_{f.cname}"
+    g.c_part += "void {name}({ps.join(", ")}) \{ *r = {f.cname}({given.join(", ")}); \}\n"
+    g.declare(name, "void", types.join(", "))
+    g.line("call void @{name}({args.join(", ")})")
+    if f.ret.is("Never") {
+        g.line("unreachable")
+    } else if is_plain(x, f.ret) {
+        let v = g.load(f.ret, unsure(r))
+        g.give(x, f.ret, v)
+    } else { g.line("ret void") }
+}
+
+// ---- C's calling convention ----
+
+vow declare(g: edit Ll, name: String, ret: String, types: String) {
+    if g.declared.contains(name) { return }
+    g.declared.insert(name.clone(), true)
+    g.declares += "declare {ret} @\"{name}\"({types})\n"
+}
+vow c_symbol(g: edit Ll, x: Input, f: TFn) -> String {
+    let d = x.p.fns[f.decl].clone()
+    if d.link != "" && !g.cg.links.contains(d.link) { g.cg.links.push(d.link.clone()) }
+    let name = if d.symbol != "" { d.symbol.clone() } else { d.name.clone() }
+    // The runtime's own declarations count too.
+    if !LLVM_PRELUDE.contains(" @{name}(") { g.declare(name, "void", "...") }
+    "@\"{name}\""
+}
+/// How C passes a record: its bits in one register, or "" for by address.
+vow in_register(g: edit Ll, x: Input, t: Ty) -> String {
+    if !g.target.windows { g.problem = "`--llvm` can only pass a record such as `{show(t)}` to C by value on Windows; pass a pointer to it instead" }
+    let n = g.room(x, t).size
+    if n == 1 || n == 2 || n == 4 || n == 8 { "i{n * 8}" } else { "" }
+}
+/// Small integers are widened, as some compilers expect that of the caller.
+vow extended(t: Ty) -> String {
+    if t.is("Bool") { return " zeroext" }
+    if !t.is_int() || int_bits(t.name) >= 32 { return "" }
+    if is_signed(t.name) { " signext" } else { " zeroext" }
+}
+/// Calls C function `f`, of whose arguments the first `fixed` are named.
+vow call_c(g: edit Ll, x: Input, f: String, types: List<Ty>, fixed: Int, vals: List<String>, ret: Ty) -> String {
+    var args: List<String> = []
+    var sig: List<String> = []
+    var out = ""
+    var kind = if is_nothing(ret) { "void" } else if is_plain(x, ret) { stored(ret) } else { g.in_register(x, ret) }
+    if !is_nothing(ret) && !is_plain(x, ret) {
+        out = g.slot(x, ret)
+        if kind == "" {
+            kind = "void"
+            let s = g.room(x, ret)
+            args.push("ptr sret([{s.size} x i8]) align {s.align} {out}")
+            sig.push("ptr")
+        }
+    }
+    for i, t in types {
+        var ty = stored(t)
+        var v = vals[i].clone()
+        if !is_plain(x, t) {
+            let r = g.in_register(x, t)
+            if r != "" {
+                v = g.reg("load {r}, ptr {v}")
+                ty = r
+            } else {
+                // C may change its copy.
+                let m = g.slot(x, t)
+                g.put_at(x, t, v, sure(m))
+                v = m
+                ty = "ptr"
+            }
+        } else {
+            if t.is("Bool") { v = g.reg("zext i1 {v} to i8") }
+            if i >= fixed {
+                // What C does to arguments that the function does not name.
+                if t.is("F32") {
+                    v = g.reg("fpext float {v} to double")
+                    ty = "double"
+                } else if ty == "i8" || ty == "i16" {
+                    v = g.reg("{if t.is_int() && is_signed(t.name) { "sext" } else { "zext" }} {ty} {v} to i32")
+                    ty = "i32"
+                }
+            }
+        }
+        args.push("{ty}{if i < fixed { extended(t) } else { "" }} {v}")
+        if i < fixed { sig.push(ty) }
+    }
+    if types.len() > fixed || g.is_variadic(f) { sig.push("...") }
+    let call = "call {kind} ({sig.join(", ")}) {f}({args.join(", ")})"
+    if kind == "void" {
+        g.line(call)
+        return if out == "" { "0" } else { out }
+    }
+    let r = g.reg(call)
+    if out != "" {
+        g.line("store {kind} {r}, ptr {out}")
+        return out
+    }
+    // Only the lowest byte of a C `bool` means anything.
+    if ret.is("Bool") { g.reg("trunc i8 {r} to i1") } else { r }
+}
+vow is_variadic(g: edit Ll, f: String) -> Bool { g.declared.contains("...{f}") }
+
+/// A function C can call, which runs Vow function `id`.
+vow callback(g: edit Ll, x: Input, id: Int) -> String {
+    let f = x.fns[id].clone()
+    if x.p.fns[f.decl].kind == Extern { return g.c_symbol(x, f) }
+    let name = "@\"callback.{f.cname}\""
+    if g.declared.contains(name) { return name }
+    g.declared.insert(name.clone(), true)
+    let old = replace(edit g.b, new_body(f.ret))
+    var ps: List<String> = []
+    var args: List<String> = []
+    var kind = if is_nothing(f.ret) { "void" } else if is_plain(x, f.ret) { stored(f.ret) } else { g.in_register(x, f.ret) }
+    var ret = ""
+    if !is_nothing(f.ret) && !is_plain(x, f.ret) {
+        if kind == "" {
+            kind = "void"
+            let s = g.room(x, f.ret)
+            ps.push("ptr sret([{s.size} x i8]) align {s.align} %ret")
+            args.push("ptr %ret")
+        } else {
+            ret = g.slot(x, f.ret)
+            args.push("ptr {ret}")
+        }
+    }
+    for q in f.params {
+        let t = f.locals[q].ty.clone()
+        if is_plain(x, t) {
+            ps.push("{stored(t)} %p{q}")
+            let v = if t.is("Bool") { g.reg("trunc i8 %p{q} to i1") } else { "%p{q}" }
+            args.push("{plain(t)} {v}")
+        } else {
+            let r = g.in_register(x, t)
+            ps.push("{if r == "" { "ptr" } else { r.clone() }} %p{q}")
+            if r == "" {
+                args.push("ptr %p{q}")
+            } else {
+                let m = g.slot(x, t)
+                g.line("store {r} %p{q}, ptr {m}")
+                args.push("ptr {m}")
+            }
+        }
+    }
+    let call = "call {returned(x, f.ret)} {vow_name(x, id)}({args.join(", ")})"
+    if is_nothing(f.ret) || !is_plain(x, f.ret) {
+        g.line(call)
+        if ret == "" { g.line("ret void") } else {
+            let r = g.reg("load {kind}, ptr {ret}")
+            g.line("ret {kind} {r}")
+        }
+    } else {
+        let r = g.reg(call)
+        let r = if f.ret.is("Bool") { g.reg("zext i1 {r} to i8") } else { r }
+        g.line("ret {kind} {r}")
+    }
+    g.finish_fn("{kind} {name}({ps.join(", ")})", "#0")
+    g.b = old
+    name
+}
+
+// ---- places ----
+
+/// The address of a local variable.
+vow local_at(g: edit Ll, l: Int) -> String {
+    if l >= g.b.outside { return "%x{l}" }
+    var k = g.b.captured.position(|c| c == l).unwrap_or(-1)
+    if k < 0 {
+        k = g.b.captured.len()
+        g.b.captured.push(l)
+    }
+    if g.b.by_value { return g.add_bytes("%env", g.b.offsets[k]) }
+    let p = g.add_bytes("%env", (k + g.b.skip) * 8)
+    g.reg("load ptr, ptr {p}, !invariant.load !9")
+}
+vow prepare(g: edit Ll, x: Input, e: TExpr) -> Spot {
+    when e.kind {
+        TLocal(l) => {
+            let p = g.local_at(l)
+            SpAt(sure(p))
+        }
+        TField(b, i) => SpField(box(g.prepare(x, *b)), (*b).ty.clone(), i)
+        TDeref(b) => {
+            if !is_raw((*b).ty.name) { return SpDeref(box(g.prepare(x, *b))) }
+            let v = g.val(x, *b)
+            let loc = g.where_(x, e.span)
+            g.not_null(v, loc)
+            SpAt(unsure(v))
+        }
+        TIndex(b, i) => {
+            let q = g.prepare(x, *b)
+            let i = g.val(x, *i)
+            let loc = g.where_(x, e.span)
+            SpIndex(box(q), (*b).ty.clone(), i, loc)
+        }
+        _ => {
+            let v = g.val(x, e)
+            if !is_plain(x, e.ty) { return SpAt(sure(v)) }
+            let m = g.slot(x, e.ty)
+            g.store(e.ty, v, sure(m))
+            SpAt(sure(m))
+        }
+    }
+}
+vow not_null(g: edit Ll, v: String, loc: String) {
+    let bad = g.reg("icmp eq ptr {v}, null")
+    let m = g.text("this pointer is null")
+    g.guard(bad, "@rt_panic(ptr {loc}, ptr {m})")
+}
+vow finish(g: edit Ll, x: Input, q: Spot) -> Loc {
+    when q {
+        SpValue(v) => sure(v)
+        SpAt(a) => a.clone()
+        SpField(b, t, i) => {
+            let a = g.finish(x, *b)
+            let at = g.field_offset(x, t, 0, i)
+            let p = g.add_bytes(a.p, at)
+            Loc { p: p, sure: a.sure }
+        }
+        SpDeref(b) => {
+            let a = g.finish(x, *b)
+            let p = g.inner_at(a)
+            sure(p)
+        }
+        SpIndex(b, t, i, loc) => {
+            let a = g.finish(x, *b)
+            let n = array_len(t.name)
+            if n > 0 {
+                g.bounds(i, "{n}", loc)
+                let p = g.element(x, a.p, i, t.args[0])
+                return Loc { p: p, sure: a.sure }
+            }
+            let len = g.count_at(a)
+            g.bounds(i, len, loc)
+            let base = g.inner_at(a)
+            let p = g.element(x, base, i, t.args[0])
+            sure(p)
+        }
+    }
+}
+vow inner_at(g: edit Ll, a: Loc) -> String { if a.sure { g.inner(a.p) } else { g.reg("load ptr, ptr {a.p}") } }
+vow count_at(g: edit Ll, a: Loc) -> String {
+    if a.sure { return g.count(a.p) }
+    let q = g.add_bytes(a.p, 8)
+    g.reg("load i64, ptr {q}")
+}
+vow address(g: edit Ll, x: Input, e: TExpr) -> Loc {
+    let q = g.prepare(x, e)
+    g.finish(x, q)
+}
+
+// ---- statements ----
+
+vow stmt(g: edit Ll, x: Input, s: TStmt) {
+    when s {
+        TsLet(l, e) => {
+            g.reserve_slot(x, "%x{l}", e.ty)
+            g.open()
+            let v = g.val(x, e)
+            g.consume(v)
+            g.put_at(x, e.ty, v, sure("%x{l}"))
+            g.close(x)
+            g.own_it(x, "%x{l}", e.ty)
+        }
+        TsExpr(e) => {
+            g.open()
+            if is_place(e) { g.address(x, e) } else { g.val(x, e) }
+            g.close(x)
+        }
+        TsAssign(q, op, v, span) => {
+            g.open()
+            g.assign(x, q, op, v, span)
+            g.close(x)
+        }
+        TsWhile(cond, b) => {
+            let k = g.loop_start()
+            g.open()
+            let v = g.val(x, cond)
+            g.close(x)
+            g.line("br i1 {v}, label %body{k}, label %done{k}")
+            g.label("body{k}")
+            g.val(x, b)
+            g.b.scopes.pop()
+            g.fall("next{k}")
+            g.line("br label %head{k}")
+            g.label("done{k}")
+        }
+        TsRange(l, a, z, b, par) => {
+            g.open()
+            let v = g.val(x, a)
+            let w = g.val(x, z)
+            let t = a.ty.clone()
+            if par {
+                let base = g.slot(x, prim("Int"))
+                g.store(t, v, unsure(base))
+                let some = g.compare(Lt, t, v, w)
+                let from = g.widen(v, t)
+                let to = g.widen(w, t)
+                let n = g.reg("sub i64 {to}, {from}")
+                let count = g.reg("select i1 {some}, i64 {n}, i64 0")
+                g.par_loop(x, l, -1, l, t, false, base, count, b)
+                g.close(x)
+                return
+            }
+            let i = g.slot(x, t)
+            g.store(t, v, sure(i))
+            g.reserve_slot(x, "%x{l}", t)
+            let k = g.loop_start()
+            let now = g.load(t, sure(i))
+            let more = g.compare(Lt, t, now, w)
+            g.line("br i1 {more}, label %body{k}, label %done{k}")
+            g.label("body{k}")
+            g.store(t, now, sure("%x{l}"))
+            g.val(x, b)
+            g.b.scopes.pop()
+            g.fall("next{k}")
+            let old = g.load(t, sure(i))
+            let new = g.reg("add {if is_signed(t.name) { "nsw" } else { "nuw" }} {plain(t)} {old}, 1")
+            g.store(t, new, sure(i))
+            g.line("br label %head{k}")
+            g.label("done{k}")
+            g.close(x)
+        }
+        TsEach(ix, l, _, xs, b, par) => {
+            g.open()
+            let a = g.address(x, xs)
+            let n = g.count_at(a)
+            let base = g.inner_at(a)
+            let v = x.fns[g.f].locals[l].clone()
+            if par {
+                let m = g.slot(x, prim("Int"))
+                g.line("store ptr {base}, ptr {m}")
+                g.par_loop(x, if ix >= 0 { ix } else { l }, ix, l, v.ty, true, m, n, b)
+                g.close(x)
+                return
+            }
+            let i = g.slot(x, prim("Int"))
+            let int = prim("Int")
+            g.store(int, "0", sure(i))
+            if ix >= 0 { g.reserve_slot(x, "%x{ix}", int) }
+            let k = g.loop_start()
+            let now = g.load(int, sure(i))
+            let more = g.reg("icmp slt i64 {now}, {n}")
+            g.line("br i1 {more}, label %body{k}, label %done{k}")
+            g.label("body{k}")
+            if ix >= 0 { g.store(int, now, sure("%x{ix}")) }
+            g.bind_item(x, l, v, base, now)
+            g.val(x, b)
+            g.b.scopes.pop()
+            g.fall("next{k}")
+            let old = g.load(int, sure(i))
+            let new = g.reg("add nuw nsw i64 {old}, 1")
+            g.store(int, new, sure(i))
+            g.line("br label %head{k}")
+            g.label("done{k}")
+            g.close(x)
+        }
+    }
+}
+/// Makes `%x{l}` the item at index `i`: a copy, or the item itself.
+vow bind_item(g: edit Ll, x: Input, l: Int, v: Local, base: String, i: String) {
+    let p = g.element(x, base, i, v.ty)
+    if v.kind != Owned {
+        g.line("%x{l} = getelementptr inbounds i8, ptr {p}, i64 0")
+        return
+    }
+    g.reserve_slot(x, "%x{l}", v.ty)
+    let w = if is_plain(x, v.ty) { g.load(v.ty, sure(p)) } else { p }
+    g.put_at(x, v.ty, w, sure("%x{l}"))
+}
+vow loop_start(g: edit Ll) -> Int {
+    let k = g.id()
+    g.fall("head{k}")
+    g.b.scopes.push(Scope { drops: [], loop_id: k })
+    k
+}
+vow assign(g: edit Ll, x: Input, q: TExpr, op: Option<Op>, v: TExpr, span: Span) {
+    if is_some(op) && q.ty.is("String") {
+        let a = g.prepare(x, v)
+        let b = g.prepare(x, q)
+        let from = g.finish(x, a)
+        let to = g.finish(x, b)
+        let p = g.inner_at(from)
+        let n = g.count_at(from)
+        g.line("call void @rt_put(ptr {to.p}, ptr {p}, i64 {n})")
+        return
+    }
+    let new = g.val(x, v)
+    let a = g.address(x, q)
+    when op {
+        Some(o) => {
+            let old = g.load(q.ty, a)
+            let r = g.arith(x, o, q.ty, old, new, span)
+            g.store(q.ty, r, a)
+        }
+        None => {
+            g.consume(new)
+            g.drop_at(x, q.ty, a.p)
+            g.put_at(x, q.ty, new, a)
+        }
+    }
+}
+/// Turns a loop body into a function that runs a block of iterations. `%env`
+/// holds the range's start or the list's items, then the variables' addresses.
+vow par_loop(g: edit Ll, x: Input, first: Int, ix: Int, l: Int, t: Ty, items: Bool, base: String, count: String, body: TExpr) {
+    let k = g.id()
+    let old = replace(edit g.b, new_body(prim("Unit")))
+    g.b.outside = first
+    g.b.skip = 1
+    g.b.scopes[0].loop_id = k
+    let at = g.slot(x, prim("Int"))
+    let int = prim("Int")
+    g.line("store i64 %from, ptr {at}")
+    let start = g.reg("load {if items { "ptr" } else { stored(t) }}, ptr %env")
+    g.fall("head{k}")
+    let i = g.reg("load i64, ptr {at}")
+    let more = g.reg("icmp ult i64 {i}, %to")
+    g.line("br i1 {more}, label %body{k}, label %done{k}")
+    g.label("body{k}")
+    if items {
+        if ix >= 0 {
+            g.reserve_slot(x, "%x{ix}", int)
+            g.store(int, i, sure("%x{ix}"))
+        }
+        g.bind_item(x, l, x.fns[g.f].locals[l], start, i)
+    } else {
+        let j = if int_bits(t.name) == 64 { i.clone() } else { g.reg("trunc i64 {i} to {plain(t)}") }
+        let v = g.reg("add {plain(t)} {start}, {j}")
+        g.reserve_slot(x, "%x{l}", t)
+        g.store(t, v, sure("%x{l}"))
+    }
+    g.val(x, body)
+    g.fall("next{k}")
+    let j = g.reg("add nuw i64 {i}, 1")
+    g.line("store i64 {j}, ptr {at}")
+    g.line("br label %head{k}")
+    g.label("done{k}")
+    g.line("ret void")
+    g.finish_fn("void @par{k}(ptr %env, i64 %from, i64 %to)", "#0")
+    let used = replace(edit g.b, old).captured.clone()
+    let env = g.capture(used, 1)
+    let v = g.reg("load i64, ptr {base}")
+    g.line("store i64 {v}, ptr {env}")
+    g.line("call void @rt_par(i64 {count}, ptr @par{k}, ptr {env})")
+}
+/// An environment holding the addresses of `used`, after `skip` entries.
+vow capture(g: edit Ll, used: List<Int>, skip: Int) -> String {
+    let env = "%m{g.id()}"
+    g.raw_slot(env, (used.len() + skip) * 8, 8)
+    for i, l in used {
+        let p = g.local_at(l)
+        let q = g.add_bytes(env, (i + skip) * 8)
+        g.line("store ptr {p}, ptr {q}")
+    }
+    env
+}
+vow closure(g: edit Ll, x: Input, k: Closure, e: TExpr) -> String {
+    let n = g.id()
+    let own = k.mode == Own
+    let caps = k.caps.map(|l| x.fns[g.f].locals[l].ty.clone())
+    let offsets = g.struct_offsets(x, caps)
+    let old = replace(edit g.b, new_body(k.ret))
+    g.b.outside = k.first
+    if own {
+        g.b.by_value = true
+        g.b.captured = k.caps.clone()
+        g.b.offsets = offsets.clone()
+    }
+    var ps = ["ptr %env"]
+    if !is_plain(x, k.ret) { ps.push("ptr noalias %ret") }
+    for q in k.params { ps.push(g.param(x, x.fns[g.f].locals[q], "%x{q}")) }
+    g.take_params(x, x.fns[g.f], k.params)
+    let v = g.val(x, *k.body)
+    if (*k.body).ty.is("Never") {
+        g.line("unreachable")
+    } else {
+        g.consume(v)
+        g.leave(x, 0)
+        g.give(x, k.ret, v)
+    }
+    g.finish_fn("{returned(x, k.ret)} @closure{n}({ps.join(", ")})", "#0")
+    let used = replace(edit g.b, old).captured.clone()
+    var env = "null"
+    var free = "null"
+    if own && caps.len() > 0 {
+        var vals: List<String> = []
+        for i, l in k.caps {
+            let v = g.val(x, mk(TLocal(l), caps[i].clone(), e.span))
+            g.consume(v)
+            vals.push(v)
+        }
+        env = g.reg("call ptr @rt_alloc(i64 {g.struct_room(x, caps).size})")
+        for i, t in caps {
+            let p = g.add_bytes(env, offsets[i])
+            g.put_at(x, t, vals[i], sure(p))
+        }
+        let old = replace(edit g.b, new_body(prim("Unit")))
+        for i, t in caps {
+            let p = g.add_bytes("%env", offsets[i])
+            g.drop_at(x, t, p)
+        }
+        g.line("call void @rt_free(ptr %env)")
+        g.line("ret void")
+        g.finish_fn("void @free{n}(ptr %env)", "#0")
+        g.b = old
+        free = "@free{n}"
+    } else if !own && used.len() > 0 {
+        env = g.capture(used, 0)
+    }
+    let r = g.slot(x, e.ty)
+    g.line("store ptr @closure{n}, ptr {r}")
+    let p = g.add_bytes(r, 8)
+    g.line("store ptr {env}, ptr {p}")
+    let q = g.add_bytes(r, 16)
+    g.line("store ptr {free}, ptr {q}")
+    g.own_it(x, r, e.ty)
+    r
+}
+
+// ---- calls ----
+
+/// An argument as it is passed: its value, or the address of one.
+vow typed_arg(x: Input, a: TArg, v: String) -> String {
+    if a.mode == Own && is_plain(x, a.expr.ty) { "{plain(a.expr.ty)} {v}" } else { "ptr {v}" }
+}
+vow begin_arg(g: edit Ll, x: Input, m: Mode, e: TExpr) -> Spot {
+    if m == Own { SpValue(g.val(x, e)) } else { g.prepare(x, e) }
+}
+/// Calls `f`, which takes `%ret` first if it needs one, or after `env`.
+vow call(g: edit Ll, x: Input, f: String, env: String, args: List<String>, t: Ty) -> String {
+    var list: List<String> = []
+    if env != "" { list.push("ptr {env}") }
+    let by_address = !is_plain(x, t)
+    let r = if by_address { g.slot(x, t) } else { "0" }
+    if by_address { list.push("ptr {r}") }
+    for a in args { list.push(a.clone()) }
+    let c = "call {returned(x, t)} {f}({list.join(", ")})"
+    if !by_address && !is_nothing(t) { return g.reg(c) }
+    g.line(c)
+    if t.is("Never") {
+        g.line("unreachable")
+        g.cut()
+    }
+    if by_address { g.own_it(x, r, t) }
+    r
+}
+/// Calls function `id`, or if that is -1, the function value in `list[0]`.
+vow call_vow(g: edit Ll, x: Input, id: Int, list: List<TArg>, e: TExpr) -> String {
+    var spots: List<Spot> = []
+    for a in list { spots.push(g.begin_arg(x, a.mode, a.expr)) }
+    var vals: List<String> = []
+    for q in spots { vals.push(g.finish(x, q).p.clone()) }
+    for i, a in list { if a.mode == Own { g.consume(vals[i]) } }
+    var args: List<String> = []
+    for i, a in list { args.push(typed_arg(x, a, vals[i])) }
+    if id < 0 {
+        args.remove(0)
+        let code = g.reg("load ptr, ptr {vals[0]}")
+        let p = g.add_bytes(vals[0], 8)
+        let env = g.reg("load ptr, ptr {p}")
+        return g.call(x, code, env, args, e.ty)
+    }
+    let d = x.p.fns[x.fns[id].decl].clone()
+    if d.kind == Extern && d.variadic {
+        let f = g.c_symbol(x, x.fns[id])
+        g.declared.insert("...{f}", true)
+        return g.call_c(x, f, list.map(|a| a.expr.ty.clone()), d.params.len(), vals, e.ty)
+    }
+    g.call(x, vow_name(x, id), "", args, e.ty)
+}
+vow spawn_thread(g: edit Ll, x: Input, id: Int, list: List<TArg>, e: TExpr) -> String {
+    var vals: List<String> = []
+    for a in list { vals.push(g.val(x, a.expr)) }
+    if x.p.fns[x.fns[id].decl].variadic { g.problem = "`--llvm` cannot start a C function that takes `...` on a thread" }
+    let ret = e.ty.args[0].clone()
+    let k = g.id()
+    // Where the result goes, then the arguments.
+    var types = [Ty { name: "Ptr", args: [prim("Unit")] }]
+    for a in list { types.push(a.expr.ty.clone()) }
+    let offsets = g.struct_offsets(x, types)
+    let old = replace(edit g.b, new_body(prim("Unit")))
+    let out = g.reg("load ptr, ptr %p")
+    var args: List<String> = []
+    for i, a in list {
+        let p = g.add_bytes("%p", offsets[i + 1])
+        let v = if a.mode == Own && is_plain(x, a.expr.ty) { g.load(a.expr.ty, sure(p)) } else { p }
+        args.push(typed_arg(x, a, v))
+    }
+    let v = g.call(x, vow_name(x, id), "", args, ret)
+    g.put_at(x, ret, v, sure(out))
+    // The function only borrowed these, so the thread frees them.
+    for i, a in list {
+        if a.mode != Own {
+            let p = g.add_bytes("%p", offsets[i + 1])
+            g.drop_at(x, a.expr.ty, p)
+        }
+    }
+    g.line("call void @rt_free(ptr %p)")
+    g.line("ret ptr null")
+    g.finish_fn("ptr @spawn{k}(ptr %p)", "#0")
+    g.b = old
+    for v in vals { g.consume(v) }
+    let t = g.slot(x, e.ty)
+    let place = g.reg("call ptr @rt_alloc(i64 {g.room(x, ret).size})")
+    g.set_inner(t, place)
+    let s = g.reg("call ptr @rt_alloc(i64 {g.struct_room(x, types).size})")
+    g.line("store ptr {place}, ptr {s}")
+    for i, a in list {
+        let p = g.add_bytes(s, offsets[i + 1])
+        g.put_at(x, a.expr.ty, vals[i], sure(p))
+    }
+    let thread = g.add_bytes(t, 8)
+    g.line("call void @rt_start(ptr {thread}, ptr @spawn{k}, ptr {s})")
+    g.own_it(x, t, e.ty)
+    t
+}
+
+// ---- values ----
+
+/// A decimal fraction in LLVM's notation, which insists on the point.
+vow decimal(s: String) -> String {
+    if s.contains(".") { return s.clone() }
+    when s.find("e", 0) {
+        Some(i) => "{s.slice(0, i)}.0{s.slice(i, s.len())}"
+        None => "{s}.0"
+    }
+}
+vow arith(g: edit Ll, x: Input, op: Op, t: Ty, a: String, b: String, span: Span) -> String {
+    let ty = plain(t)
+    if op == Eq || op == Ne || is_order(op) { return g.compare(op, t, a, b) }
+    if t.is_float() {
+        let f = when op { Add => "fadd", Sub => "fsub", Mul => "fmul", _ => "fdiv" }
+        return g.reg("{f} {g.fast}{ty} {a}, {b}")
+    }
+    let s = is_signed(t.name)
+    let bits = int_bits(t.name)
+    when op {
+        BitAnd => return g.reg("and {ty} {a}, {b}")
+        BitOr => return g.reg("or {ty} {a}, {b}")
+        BitXor => return g.reg("xor {ty} {a}, {b}")
+        WAdd => return g.reg("add {ty} {a}, {b}")
+        WSub => return g.reg("sub {ty} {a}, {b}")
+        WMul => return g.reg("mul {ty} {a}, {b}")
+        _ => {}
+    }
+    let loc = g.where_(x, span)
+    if op == Div || op == Rem {
+        let none = g.reg("icmp eq {ty} {b}, 0")
+        g.guard(none, "@rt_divzero(ptr {loc})")
+        if !s { return g.reg("{if op == Div { "udiv" } else { "urem" }} {ty} {a}, {b}") }
+        let minus = g.reg("icmp eq {ty} {b}, -1")
+        if op == Rem {
+            // Dividing by -1 leaves nothing, but could overflow on the way.
+            let safe = g.reg("select i1 {minus}, {ty} 1, {ty} {b}")
+            return g.reg("srem {ty} {a}, {safe}")
+        }
+        let least = g.reg("icmp eq {ty} {a}, -{(1 as U64) << (bits - 1) as U64}")
+        let over = g.reg("and i1 {minus}, {least}")
+        g.guard(over, "@rt_overflow(ptr {loc})")
+        return g.reg("sdiv {ty} {a}, {b}")
+    }
+    let f = when op { Add => "add", Sub => "sub", _ => "mul" }
+    let name = "llvm.{if s { "s" } else { "u" }}{f}.with.overflow.{ty}"
+    g.declare(name, "\{ {ty}, i1 \}", "{ty}, {ty}")
+    let both = g.reg("call \{ {ty}, i1 \} @\"{name}\"({ty} {a}, {ty} {b})")
+    let r = g.reg("extractvalue \{ {ty}, i1 \} {both}, 0")
+    let over = g.reg("extractvalue \{ {ty}, i1 \} {both}, 1")
+    g.guard(over, "@rt_overflow(ptr {loc})")
+    r
+}
+vow shift(g: edit Ll, x: Input, op: Op, a: String, t: Ty, b: String, bt: Ty, span: Span) -> String {
+    let n = g.widen(b, bt)
+    let bits = int_bits(t.name)
+    let bad = g.reg("icmp uge i64 {n}, {bits}")
+    let loc = g.where_(x, span)
+    let m = g.text("shift amount too large")
+    g.guard(bad, "@rt_panic(ptr {loc}, ptr {m})")
+    let k = if bits == 64 { n } else { g.reg("trunc i64 {n} to {plain(t)}") }
+    let f = if op == Shl { "shl" } else if is_signed(t.name) { "ashr" } else { "lshr" }
+    g.reg("{f} {plain(t)} {a}, {k}")
+}
+
+/// Emits code computing `e`. Gives a plain value, or the address of any other;
+/// one that needs freeing is owned by the current scope, and whoever passes
+/// ownership on must `consume` it.
+vow val(g: edit Ll, x: Input, e: TExpr) -> String {
+    when e.kind {
+        TInt(n) => show_num(n)
+        TFloat(t) => {
+            let d = decimal(t)
+            if e.ty.is("F32") { g.reg("fptrunc double {d} to float") } else { d }
+        }
+        TBool(b) => "{b}"
+        TStr(t) => {
+            let r = g.literal(x, t)
+            g.own_it(x, r, e.ty)
+            r
+        }
+        TInterp(parts) => {
+            let o = g.slot(x, e.ty)
+            g.zero(x, e.ty, o)
+            g.own_it(x, o, e.ty)
+            for q in parts {
+                when q {
+                    TPartLit(t) => g.append(o, t)
+                    TPartExpr(v) => {
+                        let a = g.address(x, v)
+                        if v.ty.is("String") {
+                            let p = g.inner_at(a)
+                            let n = g.count_at(a)
+                            g.line("call void @rt_put(ptr {o}, ptr {p}, i64 {n})")
+                        } else {
+                            let h = g.helper("show", v.ty)
+                            g.line("call void {h}(ptr {o}, ptr {a.p})")
+                        }
+                    }
+                }
+            }
+            o
+        }
+        TNeg(v) => {
+            let a = g.val(x, *v)
+            if e.ty.is_float() { g.reg("fneg {plain(e.ty)} {a}") } else { g.arith(x, Sub, e.ty, "0", a, e.span) }
+        }
+        TNot(v) => {
+            let a = g.val(x, *v)
+            g.reg("xor i1 {a}, true")
+        }
+        TBitNot(v) => {
+            let a = g.val(x, *v)
+            g.reg("xor {plain(e.ty)} {a}, -1")
+        }
+        TBin(op, a, b) => g.binary_op(x, op, *a, *b, e)
+        TClosure(k) => g.closure(x, k, e)
+        TCall(id, list) => g.call_vow(x, id, list, e)
+        TApply(list) => g.call_vow(x, -1, list, e)
+        TSpawn(id, list) => g.spawn_thread(x, id, list, e)
+        TFnPtr(id) => g.callback(x, id)
+        TCallPtr(f, list) => {
+            let p = g.val(x, *f)
+            var vals: List<String> = []
+            for a in list { vals.push(g.val(x, a)) }
+            let loc = g.where_(x, e.span)
+            g.not_null(p, loc)
+            g.call_c(x, p, list.map(|a| a.ty.clone()), list.len(), vals, e.ty)
+        }
+        TMake(i, fs) => {
+            var vals: List<String> = []
+            for f in fs { vals.push(g.val(x, f.value)) }
+            let r = g.slot(x, e.ty)
+            let choice_ = g.is_choice(x, e.ty)
+            if choice_ { g.line("store i32 {i}, ptr {r}") }
+            for k, f in fs {
+                g.consume(vals[k])
+                let at = g.field_offset(x, e.ty, i, f.field)
+                let t = g.field_type(x, e.ty, i, f.field)
+                let p = g.add_bytes(r, at)
+                g.put_at(x, t, vals[k], Loc { p: p, sure: !choice_ })
+            }
+            g.own_it(x, r, e.ty)
+            r
+        }
+        TList(xs) => {
+            var vals: List<String> = []
+            for v in xs { vals.push(g.val(x, v)) }
+            let r = g.slot(x, e.ty)
+            let t = e.ty.args[0].clone()
+            var base = r.clone()
+            if array_len(e.ty.name) == 0 {
+                g.zero(x, e.ty, r)
+                if xs.len() > 0 {
+                    base = g.reg("call ptr @rt_alloc(i64 {xs.len() * g.room(x, t).size})")
+                    g.set_inner(r, base)
+                    g.set_count(r, 8, "{xs.len()}")
+                    g.set_count(r, 16, "{xs.len()}")
+                }
+            }
+            for i, v in vals {
+                g.consume(v)
+                let p = g.element(x, base, "{i}", t)
+                g.put_at(x, t, v, sure(p))
+            }
+            g.own_it(x, r, e.ty)
+            r
+        }
+        TIf(cond, a, b) => {
+            let r = g.result_slot(x, e.ty)
+            let v = g.val(x, *cond)
+            let k = g.id()
+            g.line("br i1 {v}, label %then{k}, label %else{k}")
+            g.label("then{k}")
+            g.branch(x, *a, r)
+            g.line("br label %end{k}")
+            g.label("else{k}")
+            when b { Some(f) => g.branch(x, *f, r), None => {} }
+            g.fall("end{k}")
+            g.result(x, r, e.ty)
+        }
+        TMatch(m, v, arms) => g.match_value(x, m, *v, arms, e.ty)
+        TBlock(ss, tail) => {
+            let r = g.result_slot(x, e.ty)
+            g.open()
+            for s in ss { g.stmt(x, s) }
+            when tail {
+                Some(t) => {
+                    let v = g.val(x, *t)
+                    if !(*t).ty.is("Never") && r != "" {
+                        g.consume(v)
+                        g.put_at(x, e.ty, v, sure(r))
+                    }
+                }
+                None => {}
+            }
+            g.close(x)
+            g.result(x, r, e.ty)
+        }
+        TCast(v, wrap) => g.cast(x, *v, wrap, e)
+        TTry(v) => g.try_value(x, *v, e.ty)
+        TReturn(v) => {
+            var r = "0"
+            when v {
+                Some(v) => {
+                    r = g.val(x, *v)
+                    g.consume(r)
+                }
+                None => {}
+            }
+            g.leave(x, 0)
+            let t = g.b.ret.clone()
+            g.give(x, t, r)
+            g.cut()
+            "0"
+        }
+        TBreak => g.leave_loop(x, "done")
+        TContinue => g.leave_loop(x, "next")
+        TLocal(l) => {
+            let p = g.local_at(l)
+            if is_plain(x, e.ty) { return g.load(e.ty, sure(p)) }
+            let v = x.fns[g.f].locals[l].clone()
+            let copy = g.copies(x, e.ty)
+            if copy && v.kind == Owned && !v.mutable { return p }
+            let r = g.temp(x, e.ty, p)
+            if !copy { g.zero(x, e.ty, p) }
+            r
+        }
+        _ => {
+            let a = g.address(x, e)
+            if is_plain(x, e.ty) { g.load(e.ty, a) } else { g.temp(x, e.ty, a.p) }
+        }
+    }
+}
+vow leave_loop(g: edit Ll, x: Input, to: String) -> String {
+    var d = g.b.scopes.len() - 1
+    while g.b.scopes[d].loop_id == 0 { d -= 1 }
+    let k = g.b.scopes[d].loop_id
+    g.leave(x, d)
+    g.jump_to("{to}{k}")
+    "0"
+}
+/// Memory for the result of a branching expression, or "" if there is none.
+vow result_slot(g: edit Ll, x: Input, t: Ty) -> String { if is_nothing(t) { "" } else { g.slot(x, t) } }
+vow result(g: edit Ll, x: Input, r: String, t: Ty) -> String {
+    if r == "" { return "0" }
+    if is_plain(x, t) { return g.load(t, sure(r)) }
+    g.own_it(x, r, t)
+    r.clone()
+}
+vow branch(g: edit Ll, x: Input, e: TExpr, r: String) {
+    g.open()
+    let v = g.val(x, e)
+    if r != "" && !is_nothing(e.ty) {
+        g.consume(v)
+        g.put_at(x, e.ty, v, sure(r))
+    }
+    g.close(x)
+}
+vow binary_op(g: edit Ll, x: Input, op: Op, a: TExpr, b: TExpr, e: TExpr) -> String {
+    if op == And || op == Or {
+        let r = g.slot(x, e.ty)
+        let v = g.val(x, a)
+        g.store(e.ty, v, sure(r))
+        let k = g.id()
+        g.line("br i1 {v}, label %{if op == And { "both" } else { "end" }}{k}, label %{if op == And { "end" } else { "both" }}{k}")
+        g.label("both{k}")
+        g.branch(x, b, r)
+        g.fall("end{k}")
+        return g.load(e.ty, sure(r))
+    }
+    let m = if g.copies(x, a.ty) { Own } else { Borrow }
+    let pa = g.begin_arg(x, m, a)
+    let pb = g.begin_arg(x, m, b)
+    let l = g.finish(x, pa)
+    let r = g.finish(x, pb)
+    if op == Shl || op == Shr { return g.shift(x, op, l.p, a.ty, r.p, b.ty, e.span) }
+    if a.ty.is("String") && op == Add {
+        let o = g.slot(x, e.ty)
+        g.line("call void @rt_str_add(ptr {o}, ptr {l.p}, ptr {r.p})")
+        g.own_it(x, o, e.ty)
+        return o
+    }
+    if a.ty.is("String") && is_order(op) {
+        let c = g.reg("call i32 @rt_str_cmp(ptr {l.p}, ptr {r.p})")
+        return g.compare(op, prim("I32"), c, "0")
+    }
+    if is_plain(x, a.ty) { return g.arith(x, op, a.ty, l.p, r.p, e.span) }
+    let same = g.equal(x, a.ty, l, r)
+    if op == Ne { g.reg("xor i1 {same}, true") } else { same }
+}
+vow cast(g: edit Ll, x: Input, v: TExpr, wrap: Bool, e: TExpr) -> String {
+    let a = g.val(x, v)
+    let from = plain(v.ty)
+    let to = plain(e.ty)
+    let loc = g.where_(x, e.span)
+    if v.ty.is("Bool") { return g.reg("zext i1 {a} to {to}") }
+    if is_address(v.ty) || is_address(e.ty) {
+        if !is_address(e.ty) { return g.reg("ptrtoint ptr {a} to i64") }
+        let p = if is_address(v.ty) { a } else { g.reg("inttoptr i64 {a} to ptr") }
+        if is_raw(e.ty.name) && !e.ty.args[0].is("Unit") && !(is_raw(v.ty.name) && v.ty.args == e.ty.args) {
+            let align = g.room(x, e.ty.args[0]).align
+            let n = g.reg("ptrtoint ptr {p} to i64")
+            let rest = g.reg("and i64 {n}, {align - 1}")
+            let bad = g.reg("icmp ne i64 {rest}, 0")
+            let m = g.text("this address is not aligned for the type it is converted to")
+            g.guard(bad, "@rt_panic(ptr {loc}, ptr {m})")
+        }
+        return p
+    }
+    if v.ty.is_float() && e.ty.is_float() {
+        if from == to { return a }
+        return g.reg("{if to == "float" { "fptrunc" } else { "fpext" }} {from} {a} to {to}")
+    }
+    if v.ty.is_int() && e.ty.is_float() { return g.reg("{if is_signed(v.ty.name) { "sitofp" } else { "uitofp" }} {from} {a} to {to}") }
+    let bits = int_bits(e.ty.name)
+    let s = is_signed(e.ty.name)
+    let half = (1 as U64) << (bits - 1) as U64
+    if v.ty.is_float() {
+        let d = if from == "float" { g.reg("fpext float {a} to double") } else { a }
+        // One below the least, where a `Float` can still tell them apart.
+        let below = if !s { "-1.0" } else if bits == 64 { "-{half}.0" } else { "-{half + 1}.0" }
+        let hi = if s { "{half}.0" } else if bits == 64 { "18446744073709551616.0" } else { "{half * 2}.0" }
+        let p = g.reg("fcmp ogt double {d}, {below}")
+        let q = g.reg("fcmp oge double {d}, {if s { "-{half}.0" } else { "0.0" }}")
+        let r = g.reg("fcmp olt double {d}, {hi}")
+        let pq = g.reg("and i1 {p}, {q}")
+        let ok = g.reg("and i1 {pq}, {r}")
+        let bad = g.reg("xor i1 {ok}, true")
+        g.guard(bad, "@rt_overflow(ptr {loc})")
+        return g.reg("{if s { "fptosi" } else { "fptoui" }} double {d} to {to}")
+    }
+    let vs = is_signed(v.ty.name)
+    let vb = int_bits(v.ty.name)
+    let fits_all = (vs == s && vb <= bits) || (!vs && s && vb < bits)
+    if !wrap && !fits_all {
+        let w = g.reg("{if vs { "sext" } else { "zext" }} {from} {a} to i128")
+        let most = if s { half - 1 } else { half - 1 + half }
+        let low = g.reg("icmp slt i128 {w}, {if s { "-{half}" } else { "0" }}")
+        let high = g.reg("icmp sgt i128 {w}, {most}")
+        let bad = g.reg("or i1 {low}, {high}")
+        g.guard(bad, "@rt_overflow(ptr {loc})")
+    }
+    if vb == bits { return a }
+    g.reg("{if vb > bits { "trunc" } else if vs { "sext" } else { "zext" }} {from} {a} to {to}")
+}
+vow try_value(g: edit Ll, x: Input, e: TExpr, t: Ty) -> String {
+    let v = g.val(x, e)
+    let opt = e.ty.is("Option")
+    let good = if opt { 1 } else { 0 }
+    let ret = g.b.ret.clone()
+    let tag = g.reg("load i32, ptr {v}")
+    let ok = g.reg("icmp eq i32 {tag}, {good}")
+    let k = g.id()
+    g.line("br i1 {ok}, label %good{k}, label %stop{k}")
+    g.label("stop{k}")
+    g.line("store i32 {1 - good}, ptr %ret")
+    if !opt {
+        let from = g.field_offset(x, e.ty, 1, 0)
+        let to = g.field_offset(x, ret, 1, 0)
+        let p = g.add_bytes(v, from)
+        let q = g.add_bytes("%ret", to)
+        let et = e.ty.args[1].clone()
+        let w = if is_plain(x, et) { g.load(et, unsure(p)) } else { p }
+        g.put_at(x, et, w, unsure(q))
+        // Now owned by the result.
+        if !g.copies(x, e.ty) { g.zero(x, e.ty, v) }
+    }
+    g.leave(x, 0)
+    g.line("ret void")
+    g.label("good{k}")
+    let at = g.field_offset(x, e.ty, good, 0)
+    let p = g.add_bytes(v, at)
+    let r = if is_plain(x, t) { g.load(t, unsure(p)) } else { g.temp(x, t, p) }
+    g.consume(v)
+    r
+}
+
+vow match_value(g: edit Ll, x: Input, m: Mode, v: TExpr, arms: List<TArm>, t: Ty) -> String {
+    let r = g.result_slot(x, t)
+    g.open()
+    let subject = if m != Own {
+        g.address(x, v)
+    } else {
+        let w = g.val(x, v)
+        if is_plain(x, v.ty) {
+            let s = g.slot(x, v.ty)
+            g.store(v.ty, w, sure(s))
+            sure(s)
+        } else { sure(w) }
+    }
+    let k = g.id()
+    for i, a in arms {
+        // The last arm takes whatever is left.
+        let other = if i + 1 == arms.len() { "" } else { "arm{k}.{i + 1}" }
+        g.test(x, a.pat, v.ty, subject, other)
+        g.open()
+        g.bind(x, a.pat, v.ty, subject)
+        g.branch(x, a.body, r)
+        g.close(x)
+        g.line("br label %end{k}")
+        if other != "" { g.label(other) }
+    }
+    g.label("end{k}")
+    g.close(x)
+    g.result(x, r, t)
+}
+/// Jumps to `other` unless the pattern matches.
+vow test(g: edit Ll, x: Input, q: TPat, t: Ty, a: Loc, other: String) {
+    if other == "" { return }
+    var ok = ""
+    when q {
+        TpInt(n) => {
+            let v = g.load(t, a)
+            ok = g.compare(Eq, t, v, show_num(n))
+        }
+        TpBool(b) => {
+            let v = g.load(t, a)
+            ok = g.reg("icmp eq i1 {v}, {b}")
+        }
+        TpStr(s) => {
+            let p = g.inner_at(a)
+            let n = g.count_at(a)
+            let c = g.text(s)
+            ok = g.reg("call i1 @same_text(ptr {p}, i64 {n}, ptr {c}, i64 {s.len()})")
+        }
+        TpVariant(i, sub, ty) => {
+            let d = adt(x.p, edit g.cg.c, ty)
+            if g.cg.c.adts[d].variants.len() > 1 {
+                let tag = g.reg("load i32, ptr {a.p}")
+                let c = g.reg("icmp eq i32 {tag}, {i}")
+                g.unless(c, other)
+            }
+            for j, s in sub {
+                let simple = when s { TpWild => true, TpBind(_) => true, _ => false }
+                if simple { continue }
+                let f = g.part(x, ty, i, j, a)
+                g.test(x, s, g.field_type(x, ty, i, j), f, other)
+            }
+        }
+        _ => {}
+    }
+    if ok != "" { g.unless(ok, other) }
+}
+vow unless(g: edit Ll, ok: String, other: String) {
+    let n = g.id()
+    g.line("br i1 {ok}, label %yes{n}, label %{other}")
+    g.label("yes{n}")
+}
+vow part(g: edit Ll, x: Input, t: Ty, i: Int, j: Int, a: Loc) -> Loc {
+    let at = g.field_offset(x, t, i, j)
+    let p = g.add_bytes(a.p, at)
+    unsure(p)
+}
+vow bind(g: edit Ll, x: Input, q: TPat, t: Ty, a: Loc) {
+    when q {
+        TpBind(l) => {
+            if x.fns[g.f].locals[l].kind != Owned {
+                g.line("%x{l} = getelementptr inbounds i8, ptr {a.p}, i64 0")
+                return
+            }
+            g.reserve_slot(x, "%x{l}", t)
+            let v = if is_plain(x, t) { g.load(t, a) } else { a.p.clone() }
+            g.put_at(x, t, v, sure("%x{l}"))
+            if !g.copies(x, t) { g.zero(x, t, a.p) }
+            g.own_it(x, "%x{l}", t)
+        }
+        TpVariant(i, sub, ty) => {
+            for j, s in sub {
+                let f = g.part(x, ty, i, j, a)
+                g.bind(x, s, g.field_type(x, ty, i, j), f)
+            }
+        }
+        _ => {}
+    }
+}

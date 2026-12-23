@@ -1,0 +1,60 @@
+// A small neural network that learns XOR, in single-precision numbers.
+// For speed: vow --llvm --cpu native --fast-math run examples/neural.vow
+
+record Layer { inputs: Int, outputs: Int, weights: List<F32>, bias: List<F32> }
+
+vow new_layer(inputs: Int, outputs: Int, seed: edit Int) -> Layer {
+    var weights: List<F32> = []
+    for i in 0..inputs * outputs {
+        seed = (seed * 16807) % 2147483647
+        weights.push((seed % 2000) as F32 / 1000.0 - 1.0)
+    }
+    Layer { inputs: inputs, outputs: outputs, weights: weights, bias: filled(outputs, 0.0) }
+}
+/// A smooth step from -1 to 1.
+vow squash(x: F32) -> F32 { x / sqrt((1.0 + x * x) as Float) as F32 }
+vow slope(x: F32) -> F32 {
+    let d = (1.0 + x * x) as Float
+    (1.0 / (d * sqrt(d))) as F32
+}
+vow run(l: Layer, x: List<F32>) -> List<F32> {
+    var out = l.bias.clone()
+    for o in 0..l.outputs { for i in 0..l.inputs { out[o] += l.weights[o * l.inputs + i] * x[i] } }
+    out
+}
+/// Moves the layer against its error, and gives the error of its inputs.
+vow learn(l: edit Layer, x: List<F32>, wrong: List<F32>, rate: F32) -> List<F32> {
+    var back: List<F32> = filled(l.inputs, 0.0)
+    for o in 0..l.outputs {
+        for i in 0..l.inputs {
+            let k = o * l.inputs + i
+            back[i] += l.weights[k] * wrong[o]
+            l.weights[k] -= rate * wrong[o] * x[i]
+        }
+        l.bias[o] -= rate * wrong[o]
+    }
+    back
+}
+
+vow main() uses Console {
+    var seed = 42
+    var first = new_layer(2, 8, edit seed)
+    var second = new_layer(8, 1, edit seed)
+    let cases: List<List<F32>> = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    let answers: List<F32> = [0.0, 1.0, 1.0, 0.0]
+    for round in 0..4000 {
+        for k, x in cases {
+            let middle = run(first, x)
+            let shown = middle.map(|v| squash(v))
+            let guess = run(second, shown)[0]
+            let back = learn(edit second, shown, [guess - answers[k]], 0.05)
+            var wrong: List<F32> = []
+            for i, v in middle { wrong.push(back[i] * slope(v)) }
+            learn(edit first, x, wrong, 0.05)
+        }
+    }
+    for x in cases {
+        let guess = run(second, run(first, x).map(|v| squash(v)))[0]
+        print("{x[0]} xor {x[1]} = {if guess > 0.5 { 1 } else { 0 }}")
+    }
+}

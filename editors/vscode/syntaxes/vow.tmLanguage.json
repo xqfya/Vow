@@ -157,7 +157,7 @@
       "patterns": [
         {
           "name": "keyword.control.vow",
-          "match": "\\b(if|else|while|for|in|when|return|break|continue|spawn|parallel|import)\\b"
+          "match": "\\b(if|else|while|for|in|when|return|break|continue|spawn|parallel|unsafe|import)\\b"
         },
         {
           "name": "keyword.other.contract.vow",
@@ -189,7 +189,7 @@
       "patterns": [
         {
           "name": "support.type.vow",
-          "match": "\\b(Int|I64|I32|I16|I8|U64|U32|U16|U8|Float|Bool|String|Unit|Never|List|Box|Map|Option|Result|Task|Channel|Self)\\b"
+          "match": "\\b(Int|I64|I32|I16|I8|U64|U32|U16|U8|Float|F32|Ptr|MutPtr|Handle|Array|Bool|String|Unit|Never|List|Box|Map|Option|Result|Task|Channel|Self)\\b"
         },
         {
           "name": "constant.other.vow",

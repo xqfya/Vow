@@ -5,6 +5,7 @@ stage1 is compiler/main.vow built by the Rust compiler. Then, side by side:
     exit codes) for every program in the repository, the compiler included
   - the whole test suite must pass when stage1 does the compiling
   - the compiler must compile itself with no leak or invalid free
+  - the same must hold when it compiles through LLVM, if that is installed
   - stage2, the compiler built by stage1, must emit the same C for the compiler
     as stage1 does, so building again could never change anything
 stage2 is built without optimisation: it is faster, and covers both settings.
@@ -46,9 +47,19 @@ def same_output(stage1):
     if bad: return f"{len(bad)} of {len(files)} differ\n" + "\n".join(bad[:12]), None
     return None, f"identical C and errors for all {len(files)} programs"
 
-def suite(stage1):
-    r = subprocess.run(["cargo", "test", "--release"], capture_output=True, text=True, env={**os.environ, "VOW_EXE": stage1})
-    return (r.stdout[-3000:], None) if r.returncode else (None, "test suite passes with the Vow compiler")
+def suite(stage1, flags=""):
+    r = subprocess.run(["cargo", "test", "--release"], capture_output=True, text=True, env={**os.environ, "VOW_EXE": stage1, "VOW_FLAGS": flags})
+    return (r.stdout[-3000:], None) if r.returncode else (None, f"test suite passes with the Vow compiler {flags}".strip())
+
+def through_llvm(stage1, native):
+    """The compiler, compiled by LLVM without a leak, must write the same IR."""
+    code, _, err = run(stage1, "--llvm", "--debug", "--track-memory", "build", main, "-o", native)
+    if b"were not found" in err: return None, "LLVM is not installed, so its backend was NOT tested"
+    if code: return err.decode(errors="replace")[:2000], None
+    a, b = run(stage1, "emit-llvm", main), run(native, "emit-llvm", main)
+    if a != b: return f"the LLVM-built compiler differs: {b[2].decode(errors='replace')[:600]}", None
+    bad, good = suite(stage1, "--llvm")
+    return bad, good and f"LLVM: rebuilds the compiler with the same {len(a[1]):,} bytes of IR, and the {good}"
 
 def fixed_point(stage1, stage2):
     must(stage1, "--debug", "build", main, "-o", stage2)
@@ -72,6 +83,10 @@ with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
         bad, good = j.result()
         print(f"FAILED: {bad}" if bad else good, flush=True)
         failed |= bool(bad)
+    # Not alongside the first suite: both write the same scratch files.
+    bad, good = through_llvm(stage1, os.path.join(tmp, "native" + exe))
+    print(f"FAILED: {bad}" if bad else good, flush=True)
+    failed |= bool(bad)
     if failed: sys.exit(1)
     if "-o" in sys.argv: shutil.copy(stage1, sys.argv[sys.argv.index("-o") + 1])
     print(f"all good ({time.perf_counter() - begin:.0f}s)")

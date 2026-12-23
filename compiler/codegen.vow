@@ -118,15 +118,22 @@ vow c_str(b: String) -> String {
     s
 }
 
-vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
-    var g = Gen {
+vow new_gen(c: take Checker) -> Gen {
+    Gen {
         c: c, types: "", protos: "", out: "", done: new_map(), nest: 0, later: [], threads: "", outside: 0, captured: [], by_value: false, ret: prim("Unit"), helpers: new_map(), queue: [], n: 0, scopes: [], f: 0, raw: false, links: []
     }
+}
+vow generate(x: Input, c: take Checker, main: Option<Int>) -> String {
+    var g = new_gen(c)
     for i in 0..x.fns.len() { gen_fn(x, edit g, i, x.fns[i]) }
     when main {
         Some(m) => gen_main(x, edit g, x.fns[m])
         None => {}
     }
+    finish_c(x, edit g)
+}
+/// Writes what is still missing, and puts everything together.
+vow finish_c(x: Input, g: edit Gen) -> String {
     while true {
         when g.queue.pop() {
             Some(h) => helper_body(x, edit g, h.kind, h.ty)

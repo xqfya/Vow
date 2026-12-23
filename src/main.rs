@@ -320,6 +320,9 @@ fn cli() {
         let i = args[..end].iter().position(|a| a == n);
         i.map(|i| args.remove(i)).is_some()
     };
+    if flag("--llvm") || flag("emit-llvm") {
+        fail("the LLVM backend is in the self-hosted compiler\n  = help: build that one first: vow build compiler/main.vow -o vow.exe");
+    }
     let (debug, track, window, encrypt) = (flag("--debug"), flag("--track-memory"), flag("--window"), flag("--encrypt"));
     let (Some(cmd), Some(file)) = (args.first(), args.get(1)) else {
         println!("{USAGE}");
