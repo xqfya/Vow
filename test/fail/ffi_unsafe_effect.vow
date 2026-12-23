@@ -1,0 +1,2 @@
+// error: `unsafe` uses Foreign, but `main` does not declare it
+vow main() { unsafe { } }

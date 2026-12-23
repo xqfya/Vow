@@ -1,0 +1,2 @@
+// error: expected the name of the C function
+extern vow f() = 3

@@ -1,0 +1,4 @@
+// error: `same` has no single address
+extern vow run_each(f: extern vow(I32) -> I32)
+vow same<T>(x: take T) -> T { x }
+vow main() uses Foreign { unsafe { run_each(same) } }

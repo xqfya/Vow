@@ -1,0 +1,2 @@
+// error: there is no loop here
+vow main() { for i in 0..3 { [1].each(edit |x| { if x > 0 { break } }) } }

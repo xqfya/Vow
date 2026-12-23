@@ -1,0 +1,2 @@
+// error: this is not the name of a C function
+extern vow f() = "a b"

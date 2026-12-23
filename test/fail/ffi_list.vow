@@ -1,0 +1,3 @@
+// error: C has no type like `List<U8>`
+extern vow puts(s: List<U8>) -> I32
+vow main() uses Foreign { unsafe { puts([]) } }

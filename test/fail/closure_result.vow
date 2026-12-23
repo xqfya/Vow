@@ -1,0 +1,3 @@
+// error: `Result` is ignored
+vow main() { [1].each(edit |x| { let r: Result<Int, Int> = Ok(x)
+ r }) }

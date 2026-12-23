@@ -1,0 +1,2 @@
+// error: nothing can follow `...`
+extern vow f(..., x: I32)

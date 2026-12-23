@@ -1,0 +1,4 @@
+// error: may only read it
+vow main() { var n = 0
+ [1].map(|x| { n += x
+ x }) }

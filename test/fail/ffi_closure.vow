@@ -1,0 +1,3 @@
+// error: C needs a function with a name here
+extern vow run_each(f: extern vow(I32) -> I32)
+vow main() uses Foreign { unsafe { run_each(|x| x) } }

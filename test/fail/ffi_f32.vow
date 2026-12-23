@@ -1,0 +1,3 @@
+// error: expected `F32`, found `Float`
+vow main() { let a = 1.5
+    let b: F32 = a }

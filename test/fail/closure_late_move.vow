@@ -1,0 +1,4 @@
+// error: `s` was moved
+vow go(f: vow() -> Int, s: take String) { f() }
+vow main() { let s = "a{1}"
+ go(|| s.len(), s) }

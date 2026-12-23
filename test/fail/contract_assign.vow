@@ -1,0 +1,5 @@
+// error: a contract cannot change anything
+vow f(x: edit Int) expects { x = 1
+ true } {}
+vow main() { var y = 0
+ f(edit y) }

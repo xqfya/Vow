@@ -1,0 +1,4 @@
+// error: converting `Ptr<U8>` to `Ptr<Int>` is unsafe
+import "../../lib/ffi.vow"
+vow main() { let p: Ptr<U8> = null()
+    let q = p as Ptr<Int> }

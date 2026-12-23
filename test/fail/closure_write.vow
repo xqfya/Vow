@@ -1,0 +1,4 @@
+// error: may only read it
+vow main() { var n = 0
+ let f = |x: Int| { n = x }
+ f(1) }

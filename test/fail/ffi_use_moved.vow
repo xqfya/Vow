@@ -1,0 +1,5 @@
+// error: `h` was moved
+import "../../lib/ffi.vow"
+vow main() uses Foreign { let h: Handle<Int> = buffer(1)
+    let g = h
+    let p = h.pointer() }

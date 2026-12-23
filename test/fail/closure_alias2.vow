@@ -1,0 +1,4 @@
+// error: changed and used by the same call
+vow two(f: vow() -> Int, g: edit vow()) { g() }
+vow main() { var n = 1
+ two(|| n, edit || n += 1) }

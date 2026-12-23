@@ -1,0 +1,5 @@
+// error: changed and used by the same call
+record P { a: List<Int> }
+vow f(a: edit P, b: List<Int>) {}
+vow main() { var p = P { a: [] }
+ f(edit p, p.a) }

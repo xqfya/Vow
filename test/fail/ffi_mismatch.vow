@@ -1,0 +1,5 @@
+// error: expected `MutPtr<U8>`, found `Ptr<U8>`
+import "../../lib/ffi.vow"
+extern vow fill(p: MutPtr<U8>)
+vow main() uses Foreign { let p: Ptr<U8> = null()
+    unsafe { fill(p) } }

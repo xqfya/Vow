@@ -1,0 +1,2 @@
+// error: `Array<Int, 3>` needs 3 value(s), found 2
+vow main() { let a: Array<Int, 3> = [1, 2] }

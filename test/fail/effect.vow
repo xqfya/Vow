@@ -1,0 +1,3 @@
+// error: uses Console, but `f` does not declare it
+vow f() { print("x") }
+vow main() uses Console { f() }

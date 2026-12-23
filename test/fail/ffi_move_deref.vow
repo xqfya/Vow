@@ -1,0 +1,5 @@
+// error: cannot move a `String` out of the value that holds it
+import "../../lib/ffi.vow"
+vow main() uses Foreign { var s = "a"
+    let p = pointer_to(edit s)
+    let t = unsafe { *p } }

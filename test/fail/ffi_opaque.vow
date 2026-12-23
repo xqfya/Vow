@@ -1,0 +1,4 @@
+// error: only C knows what is inside `File`
+extern record File
+vow f(x: File) { }
+vow main() { }

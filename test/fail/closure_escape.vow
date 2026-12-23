@@ -1,0 +1,3 @@
+// error: is only borrowed
+vow keep(f: vow() -> Int) -> vow() -> Int { f }
+vow main() { keep(|| 1) }

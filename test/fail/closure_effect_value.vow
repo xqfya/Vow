@@ -1,0 +1,4 @@
+// error: expected `vow()`, found `vow() uses Console`
+vow keep(f: take vow()) {}
+vow main() uses Console { let f = || print("x")
+ keep(f) }

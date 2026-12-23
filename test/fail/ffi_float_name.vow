@@ -1,0 +1,2 @@
+// error: type `F32` is already defined
+record F32 { x: Int }

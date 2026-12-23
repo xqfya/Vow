@@ -1,0 +1,4 @@
+// error: in use by an enclosing
+vow main() { var o = [Some("a")]
+ when o[0] { Some(s) => o.clear()
+ None => {} } }

@@ -1,0 +1,4 @@
+// error: changed and used by the same call
+vow f(a: edit Int, b: edit Int) {}
+vow main() { var xs = [1, 2]
+ f(edit xs[0], edit xs[1]) }

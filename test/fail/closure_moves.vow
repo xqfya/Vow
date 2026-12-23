@@ -1,0 +1,4 @@
+// error: `s` was moved
+vow main() uses Console { let s = "a{1}"
+ let f = || s.len()
+ print(s) }

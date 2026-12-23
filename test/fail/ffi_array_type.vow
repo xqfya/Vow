@@ -1,0 +1,2 @@
+// error: an `Array` cannot hold `String`
+vow main() { let a: Array<String, 1> = ["a"] }

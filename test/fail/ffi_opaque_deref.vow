@@ -1,0 +1,5 @@
+// error: nothing is known about what this `Ptr<File>` points to
+import "../../lib/ffi.vow"
+extern record File
+vow main() uses Foreign { let p: Ptr<File> = null()
+    unsafe { let x = *p } }

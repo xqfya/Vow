@@ -1,0 +1,3 @@
+// error: cannot give it away
+vow main() { let o = Some("a{1}")
+ [1].each(edit |x| { when take o { Some(s) => {}, None => {} } }) }

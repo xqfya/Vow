@@ -1,0 +1,3 @@
+// error: `f` uses Console
+vow main() { let f = || print("x")
+ f() }

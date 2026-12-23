@@ -1,0 +1,4 @@
+// error: C cannot take an argument as `edit`
+extern vow f(p: edit I32)
+vow main() uses Foreign { var x: I32 = 1
+    unsafe { f(edit x) } }

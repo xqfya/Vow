@@ -1,0 +1,4 @@
+// error: C has no type like `String`
+extern vow run_each(f: extern vow(I32) -> I32)
+vow g(x: String) -> I32 { 1 }
+vow main() uses Foreign { unsafe { run_each(g) } }

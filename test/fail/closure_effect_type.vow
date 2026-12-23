@@ -1,0 +1,3 @@
+// error: type of this function value does not allow
+vow keep(f: take vow()) {}
+vow main() uses Console { keep(|| print("x")) }
